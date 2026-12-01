@@ -24,7 +24,7 @@
     // --- IMPORT FIREBASE SDK ---
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
     import { 
-      getFirestore, collection, doc, setDoc, deleteDoc, updateDoc, onSnapshot 
+      getFirestore, collection, doc, getDocFromServer, setDoc, deleteDoc, updateDoc, onSnapshot 
     } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
     // --- FIREBASE CONFIGURATION ---
@@ -58,6 +58,18 @@
       return p;
     };
 
+    // Helper: Pesan error Firebase yang jelas
+    const getFirebaseErrorMessage = (err) => {
+      if (!err) return 'Terjadi kesalahan.';
+      if (err.code === 'permission-denied') {
+        return 'Akses database ditolak (periksa Firestore Rules di Firebase Console).';
+      }
+      if (err.code === 'unavailable') {
+        return 'Koneksi ke Firebase terputus. Periksa jaringan internet Anda.';
+      }
+      return err.message || 'Terjadi kesalahan koneksi database.';
+    };
+
     // --- FUNGSI GLOBAL DOWNLOAD PDF ---
     const downloadPDF = (elementId, fileName, pdfMargin = 0.3) => {
         const element = document.getElementById(elementId);
@@ -82,6 +94,7 @@
       const [isAdminLoggedIn, setIsAdminLoggedIn] = useState(false);
       const [toast, setToast] = useState(null);
       const [loading, setLoading] = useState(true);
+      const [dbError, setDbError] = useState(null);
 
       // App Data States (Dari Firebase)
       const [settings, setSettings] = useState(DEFAULT_SETTINGS);
@@ -91,51 +104,109 @@
 
       // Sinkronisasi dengan Firebase Realtime (onSnapshot)
       useEffect(() => {
-        // Objek untuk melacak status pemuatan setiap data secara spesifik
+        let isMounted = true;
         let loadedStatus = { settings: false, packages: false, payments: false, regs: false };
 
         const checkAllLoaded = () => {
+          if (!isMounted) return;
           if (loadedStatus.settings && loadedStatus.packages && loadedStatus.payments && loadedStatus.regs) {
             setLoading(false);
           }
         };
 
-        const unsubSettings = onSnapshot(doc(db, "settings", "global"), (docSnap) => {
-          if (docSnap.exists()) {
-            setSettings(docSnap.data());
-          } else {
-            setDoc(doc(db, "settings", "global"), DEFAULT_SETTINGS);
-          }
-          loadedStatus.settings = true;
+        const handleSnapshotError = (key, error) => {
+          console.error(`Firebase listener error (${key}):`, error);
+          if (!isMounted) return;
+          setDbError(getFirebaseErrorMessage(error));
+          loadedStatus[key] = true;
           checkAllLoaded();
-        });
+        };
 
-        const unsubPackages = onSnapshot(collection(db, "packages"), (snap) => {
-          setPackages(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-          loadedStatus.packages = true;
-          checkAllLoaded();
-        });
+        const unsubSettings = onSnapshot(
+          doc(db, "settings", "global"),
+          async (docSnap) => {
+            if (!isMounted) return;
+            setDbError(null);
+            if (docSnap.exists()) {
+              const data = docSnap.data() || {};
+              setSettings({
+                logo: data.logo && data.logo.trim() !== '' ? data.logo : DEFAULT_SETTINGS.logo,
+                adminPhone: data.adminPhone ?? DEFAULT_SETTINGS.adminPhone,
+                waRegTemplate: data.waRegTemplate ?? DEFAULT_SETTINGS.waRegTemplate,
+                waApproveTemplate: data.waApproveTemplate ?? DEFAULT_SETTINGS.waApproveTemplate
+              });
+            } else if (!docSnap.metadata.fromCache) {
+              // Pastikan ke server sebelum inisialisasi agar tidak pernah menimpa data yang sudah ada
+              try {
+                const serverSnap = await getDocFromServer(doc(db, "settings", "global"));
+                if (!isMounted) return;
+                if (serverSnap.exists()) {
+                  const data = serverSnap.data() || {};
+                  setSettings({
+                    logo: data.logo && data.logo.trim() !== '' ? data.logo : DEFAULT_SETTINGS.logo,
+                    adminPhone: data.adminPhone ?? DEFAULT_SETTINGS.adminPhone,
+                    waRegTemplate: data.waRegTemplate ?? DEFAULT_SETTINGS.waRegTemplate,
+                    waApproveTemplate: data.waApproveTemplate ?? DEFAULT_SETTINGS.waApproveTemplate
+                  });
+                } else {
+                  await setDoc(doc(db, "settings", "global"), DEFAULT_SETTINGS, { merge: true });
+                }
+              } catch (err) {
+                console.error("Gagal memverifikasi settings di server:", err);
+                setDbError(getFirebaseErrorMessage(err));
+              }
+            }
+            loadedStatus.settings = true;
+            checkAllLoaded();
+          },
+          (error) => handleSnapshotError('settings', error)
+        );
 
-        const unsubPayments = onSnapshot(collection(db, "payments"), (snap) => {
-          setPayments(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-          loadedStatus.payments = true;
-          checkAllLoaded();
-        });
+        const unsubPackages = onSnapshot(
+          collection(db, "packages"),
+          (snap) => {
+            if (!isMounted) return;
+            setDbError(null);
+            setPackages(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+            loadedStatus.packages = true;
+            checkAllLoaded();
+          },
+          (error) => handleSnapshotError('packages', error)
+        );
 
-        const unsubRegs = onSnapshot(collection(db, "registrations"), (snap) => {
-          setRegistrations(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-          loadedStatus.regs = true;
-          checkAllLoaded();
-        });
+        const unsubPayments = onSnapshot(
+          collection(db, "payments"),
+          (snap) => {
+            if (!isMounted) return;
+            setDbError(null);
+            setPayments(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+            loadedStatus.payments = true;
+            checkAllLoaded();
+          },
+          (error) => handleSnapshotError('payments', error)
+        );
+
+        const unsubRegs = onSnapshot(
+          collection(db, "registrations"),
+          (snap) => {
+            if (!isMounted) return;
+            setDbError(null);
+            setRegistrations(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+            loadedStatus.regs = true;
+            checkAllLoaded();
+          },
+          (error) => handleSnapshotError('regs', error)
+        );
 
         return () => {
+          isMounted = false;
           unsubSettings(); unsubPackages(); unsubPayments(); unsubRegs();
         };
       }, []);
 
       const showToast = (msg, type = 'info') => {
         setToast({ msg, type });
-        setTimeout(() => setToast(null), 3000);
+        setTimeout(() => setToast(null), 3500);
       };
 
       if (loading) {
@@ -144,6 +215,12 @@
 
       return (
         <div className="min-h-screen bg-slate-50 text-gray-900 font-sans selection:bg-yellow-300">
+          {dbError && (
+            <div className="bg-red-600 text-white text-center text-sm py-2 px-4 font-medium no-print">
+              Peringatan Database: {dbError}
+            </div>
+          )}
+
           {toast && (
             <div className={`fixed top-5 left-1/2 transform -translate-x-1/2 z-50 px-6 py-3 rounded-full shadow-lg text-white font-medium transition-all ${toast.type === 'error' ? 'bg-red-500' : toast.type === 'success' ? 'bg-green-500' : 'bg-sky-500'}`}>
               {toast.msg}
@@ -182,12 +259,18 @@
         name: '', userWa: '', address: '', packageId: '', paymentId: '', receipt: '', agree: false
       });
       const [isSubmitting, setIsSubmitting] = useState(false);
+      const [logoError, setLogoError] = useState(false);
       
       const [isSuccess, setIsSuccess] = useState(false);
       const [waUrl, setWaUrl] = useState('');
       
       const selectedPackage = packages.find(p => p.id === formData.packageId);
       const selectedPayment = payments.find(p => p.id === formData.paymentId);
+
+      // Reset status error gambar setiap kali URL/data logo dari Firebase berubah
+      useEffect(() => {
+        setLogoError(false);
+      }, [settings.logo]);
 
       const handleImageCompress = (e) => {
         const file = e.target.files[0];
@@ -200,15 +283,27 @@
         }
 
         const reader = new FileReader();
+        reader.onerror = () => {
+          showToast('Gagal membaca file gambar.', 'error');
+        };
         reader.onload = (event) => {
           const img = new Image();
+          img.onerror = () => {
+            showToast('Format gambar tidak didukung.', 'error');
+          };
           img.onload = () => {
+            if (!img.width || !img.height) {
+              showToast('Ukuran gambar tidak valid.', 'error');
+              return;
+            }
             const canvas = document.createElement('canvas');
             const ctx = canvas.getContext('2d');
             const MAX_WIDTH = 800;
-            const scaleSize = MAX_WIDTH / img.width;
-            canvas.width = MAX_WIDTH;
-            canvas.height = img.height * scaleSize;
+            const scaleSize = img.width > MAX_WIDTH ? MAX_WIDTH / img.width : 1;
+            canvas.width = Math.round(img.width * scaleSize);
+            canvas.height = Math.round(img.height * scaleSize);
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
             ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
             
             const compressedBase64 = canvas.toDataURL('image/jpeg', 0.6);
@@ -227,7 +322,8 @@
         }
 
         setIsSubmitting(true);
-        const newRegId = Date.now().toString();
+        const newRegRef = doc(collection(db, "registrations"));
+        const newRegId = newRegRef.id;
         const newReg = {
           id: newRegId,
           date: new Date().toISOString(),
@@ -237,7 +333,7 @@
         };
 
         try {
-          await setDoc(doc(db, "registrations", newRegId), newReg);
+          await setDoc(newRegRef, newReg);
           
           showToast('Selamat, pendaftaran Anda telah berhasil dikirim', 'success');
           
@@ -253,17 +349,25 @@
           
           setFormData({ name: '', userWa: '', address: '', packageId: '', paymentId: '', receipt: '', agree: false });
         } catch (error) {
-          showToast('Terjadi kesalahan koneksi database.', 'error');
+          console.error('Gagal menyimpan pendaftaran:', error);
+          showToast(getFirebaseErrorMessage(error), 'error');
         } finally {
           setIsSubmitting(false);
         }
       };
 
+      const displayLogo = logoError || !settings.logo ? DEFAULT_SETTINGS.logo : settings.logo;
+
       return (
         <div className="pb-24">
           <header className="bg-white shadow-sm sticky top-0 z-40 border-b-4 border-yellow-400">
             <div className="max-w-4xl mx-auto px-4 py-4 flex justify-center">
-              <img src={settings.logo} alt="Logo Bimbel" className="max-h-16 object-contain" onError={(e) => e.target.src = 'https://placehold.co/400x150/0ea5e9/ffffff?text=LOGO'} />
+              <img 
+                src={displayLogo} 
+                alt="Logo Bimbel" 
+                className="max-h-16 object-contain" 
+                onError={() => setLogoError(true)} 
+              />
             </div>
           </header>
 
@@ -494,7 +598,7 @@
                await deleteDoc(doc(db, "registrations", reg.id));
             }
             showToast('Data verifikasi pendaftaran dihapus dari database.', 'success');
-          } catch(err) { showToast('Gagal menghapus data', 'error'); }
+          } catch(err) { showToast(getFirebaseErrorMessage(err), 'error'); }
         }
       };
 
@@ -504,7 +608,7 @@
             await deleteDoc(doc(db, "registrations", id));
             showToast('Data pendaftar berhasil dihapus', 'success');
           } catch (err) {
-            showToast('Gagal menghapus data', 'error');
+            showToast(getFirebaseErrorMessage(err), 'error');
           }
         }
       };
@@ -532,7 +636,7 @@
           setVerifyModal(null);
           setVerifyData({ username: '', password: '' });
           showToast('Akun berhasil diverifikasi!', 'success');
-        } catch(err) { showToast('Gagal verifikasi data', 'error'); }
+        } catch(err) { showToast(getFirebaseErrorMessage(err), 'error'); }
       };
 
       return (
@@ -717,7 +821,7 @@
           try {
             for (let reg of verifiedRegs) await deleteDoc(doc(db, "registrations", reg.id));
             showToast('Semua riwayat terhapus', 'success');
-          } catch(err) { showToast('Gagal menghapus', 'error'); }
+          } catch(err) { showToast(getFirebaseErrorMessage(err), 'error'); }
         }
       };
 
@@ -777,7 +881,7 @@
            try {
              await updateDoc(doc(db, "registrations", id), { isDeletedRevenue: true });
              showToast('Dihapus dari rekapan pendapatan', 'success');
-           } catch(err) { showToast('Error', 'error'); }
+           } catch(err) { showToast(getFirebaseErrorMessage(err), 'error'); }
         }
       };
 
@@ -833,12 +937,19 @@
         e.preventDefault();
         setIsSaving(true);
         try {
-          const id = editing ? editing : Date.now().toString();
-          await setDoc(doc(db, "packages", id), { ...formData, price: Number(formData.price) });
-          showToast(editing ? 'Paket diupdate' : 'Paket ditambah', 'success');
+          const targetRef = editing ? doc(db, "packages", editing) : doc(collection(db, "packages"));
+          await setDoc(targetRef, {
+            name: formData.name,
+            price: Number(formData.price) || 0,
+            desc: formData.desc
+          }, { merge: true });
+          showToast(editing ? 'Paket diupdate di Database' : 'Paket ditambah ke Database', 'success');
           setFormData({ name: '', price: '', desc: '' });
           setEditing(null);
-        } catch(err) { showToast('Gagal menyimpan', 'error'); }
+        } catch(err) {
+          console.error('Gagal menyimpan paket:', err);
+          showToast(getFirebaseErrorMessage(err), 'error');
+        }
         setIsSaving(false);
       };
 
@@ -847,7 +958,7 @@
           try {
             await deleteDoc(doc(db, "packages", id));
             showToast('Terhapus', 'info');
-          } catch(err) { showToast('Gagal hapus', 'error'); }
+          } catch(err) { showToast(getFirebaseErrorMessage(err), 'error'); }
         }
       };
 
@@ -872,7 +983,7 @@
                 <div key={pkg.id} className="bg-white p-5 rounded-xl shadow flex justify-between items-center">
                   <div>
                     <h4 className="font-bold text-lg">{pkg.name}</h4>
-                    <p className="text-sky-600 font-semibold mb-1">Rp {pkg.price.toLocaleString('id-ID')}</p>
+                    <p className="text-sky-600 font-semibold mb-1">Rp {Number(pkg.price || 0).toLocaleString('id-ID')}</p>
                     <p className="text-sm text-gray-500">{pkg.desc}</p>
                   </div>
                   <div className="flex flex-col gap-2 ml-4">
@@ -897,19 +1008,26 @@
         e.preventDefault();
         setIsSaving(true);
         try {
-          const id = editing ? editing : Date.now().toString();
-          await setDoc(doc(db, "payments", id), formData);
-          showToast(editing ? 'Metode diupdate' : 'Metode ditambah', 'success');
+          const targetRef = editing ? doc(db, "payments", editing) : doc(collection(db, "payments"));
+          await setDoc(targetRef, {
+            type: formData.type,
+            account: formData.account,
+            instructions: formData.instructions
+          }, { merge: true });
+          showToast(editing ? 'Metode diupdate di Database' : 'Metode ditambah ke Database', 'success');
           setFormData({ type: '', account: '', instructions: '' });
           setEditing(null);
-        } catch(err) { showToast('Gagal menyimpan', 'error'); }
+        } catch(err) {
+          console.error('Gagal menyimpan metode pembayaran:', err);
+          showToast(getFirebaseErrorMessage(err), 'error');
+        }
         setIsSaving(false);
       };
 
       const handleDelete = async (id) => {
         if(window.confirm('Hapus dari Firebase?')) {
            try { await deleteDoc(doc(db, "payments", id)); showToast('Terhapus', 'info'); } 
-           catch(err) { showToast('Error', 'error'); }
+           catch(err) { showToast(getFirebaseErrorMessage(err), 'error'); }
         }
       };
 
@@ -923,7 +1041,7 @@
                 <input type="text" required value={formData.account} onChange={e=>setFormData({...formData, account: e.target.value})} className="w-full border p-2 rounded" placeholder="No Rekening"/>
                 <textarea required value={formData.instructions} onChange={e=>setFormData({...formData, instructions: e.target.value})} className="w-full border p-2 rounded h-24" placeholder="Instruksi"></textarea>
                 <div className="flex gap-2">
-                  <button type="submit" disabled={isSaving} className="bg-sky-500 text-white px-4 py-2 rounded flex-1">{isSaving ? 'Loading...' : 'Simpan'}</button>
+                  <button type="submit" disabled={isSaving} className="bg-sky-500 text-white px-4 py-2 rounded flex-1">{isSaving ? 'Menyimpan...' : 'Simpan'}</button>
                   {editing && <button type="button" onClick={() => {setEditing(null); setFormData({type:'',account:'',instructions:''})}} className="bg-gray-200 px-4 py-2 rounded">Batal</button>}
                 </div>
               </form>
@@ -952,42 +1070,123 @@
     function AdminSettings({ settings, showToast }) {
       const [formData, setFormData] = useState(settings);
       const [isSaving, setIsSaving] = useState(false);
+      const [isProcessingLogo, setIsProcessingLogo] = useState(false);
+      const [isDirty, setIsDirty] = useState(false);
+      const [logoError, setLogoError] = useState(false);
 
-      // FIX: Menjaga state form selalu sinkron apabila data props (dari Firebase) baru ditarik/terupdate
+      // Sinkronkan hanya jika tidak ada perubahan teks yang belum disimpan
       useEffect(() => {
-        setFormData(settings);
-      }, [settings]);
+        if (!isDirty) {
+          setFormData(settings);
+        }
+      }, [settings, isDirty]);
+
+      useEffect(() => {
+        setLogoError(false);
+      }, [formData.logo]);
+
+      const handleFieldChange = (field, value) => {
+        setIsDirty(true);
+        setFormData(prev => ({ ...prev, [field]: value }));
+      };
 
       const handleSave = async (e) => {
         e.preventDefault();
+        if (isProcessingLogo) {
+          showToast('Tunggu sebentar, logo masih diproses...', 'info');
+          return;
+        }
         setIsSaving(true);
         try {
-          // FIX: Menambahkan argumen { merge: true } agar tidak merusak field yang berpotensi ditambahkan ke depannya
-          await setDoc(doc(db, "settings", "global"), formData, { merge: true });
-          showToast('Pengaturan tersimpan ke Database!', 'success');
-        } catch(err) { showToast('Gagal simpan', 'error'); }
+          const payload = {
+            logo: formData.logo && formData.logo.trim() !== '' ? formData.logo : (settings.logo || DEFAULT_SETTINGS.logo),
+            adminPhone: (formData.adminPhone || '').trim(),
+            waRegTemplate: formData.waRegTemplate || '',
+            waApproveTemplate: formData.waApproveTemplate || '',
+            updatedAt: new Date().toISOString()
+          };
+          await setDoc(doc(db, "settings", "global"), payload, { merge: true });
+          setIsDirty(false);
+          showToast('Pengaturan tersimpan permanen ke Database!', 'success');
+        } catch(err) {
+          console.error('Gagal menyimpan pengaturan:', err);
+          showToast(getFirebaseErrorMessage(err), 'error');
+        }
         setIsSaving(false);
       };
 
       const handleLogoUpload = (e) => {
         const file = e.target.files[0];
-        if(!file) return;
+        if (!file) return;
+        if (file.size > 5 * 1024 * 1024) {
+          showToast('Ukuran file logo maksimal 5 MB!', 'error');
+          e.target.value = '';
+          return;
+        }
+
+        setIsProcessingLogo(true);
         const reader = new FileReader();
+        reader.onerror = () => {
+          setIsProcessingLogo(false);
+          showToast('Gagal membaca file logo.', 'error');
+        };
         reader.onload = (event) => {
           const img = new Image();
-          img.onload = () => {
-            const canvas = document.createElement('canvas');
-            const ctx = canvas.getContext('2d');
-            canvas.width = 400; canvas.height = img.height * (400 / img.width);
-            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-            const base64 = canvas.toDataURL('image/jpeg', 0.8);
-            
-            setFormData(prev => ({...prev, logo: base64})); 
+          img.onerror = () => {
+            setIsProcessingLogo(false);
+            showToast('Format gambar logo tidak didukung.', 'error');
+          };
+          img.onload = async () => {
+            try {
+              if (!img.width || !img.height) {
+                throw new Error('Dimensi gambar tidak valid.');
+              }
+              const MAX_WIDTH = 500;
+              const MAX_HEIGHT = 300;
+              const ratio = Math.min(1, MAX_WIDTH / img.width, MAX_HEIGHT / img.height);
+              const targetWidth = Math.max(1, Math.round(img.width * ratio));
+              const targetHeight = Math.max(1, Math.round(img.height * ratio));
+
+              const canvas = document.createElement('canvas');
+              const ctx = canvas.getContext('2d');
+              canvas.width = targetWidth;
+              canvas.height = targetHeight;
+
+              // Isi latar putih agar PNG transparan tidak berubah menjadi hitam
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+              let quality = 0.85;
+              let base64 = canvas.toDataURL('image/jpeg', quality);
+              while (base64.length > 600000 && quality > 0.3) {
+                quality -= 0.15;
+                base64 = canvas.toDataURL('image/jpeg', quality);
+              }
+
+              // Langsung simpan logo ke Firebase agar permanen meski user lupa klik Simpan Pengaturan
+              await setDoc(doc(db, "settings", "global"), {
+                logo: base64,
+                updatedAt: new Date().toISOString()
+              }, { merge: true });
+
+              setFormData(prev => ({ ...prev, logo: base64 }));
+              setLogoError(false);
+              showToast('Logo berhasil diperbarui & tersimpan permanen di Firebase!', 'success');
+            } catch (err) {
+              console.error('Gagal menyimpan logo:', err);
+              showToast('Gagal menyimpan logo: ' + getFirebaseErrorMessage(err), 'error');
+            } finally {
+              setIsProcessingLogo(false);
+            }
           };
           img.src = event.target.result;
         };
         reader.readAsDataURL(file);
+        e.target.value = '';
       };
+
+      const previewLogo = logoError || !formData.logo ? DEFAULT_SETTINGS.logo : formData.logo;
 
       return (
         <div className="max-w-3xl">
@@ -996,24 +1195,27 @@
             <div>
               <label className="block text-sm font-semibold mb-2">Logo Website</label>
               <div className="flex items-center gap-4">
-                <img src={formData.logo} alt="Logo" className="h-20 w-auto border rounded-lg bg-gray-50 object-contain p-2" />
-                <input type="file" accept="image/*" onChange={handleLogoUpload} className="text-sm file:py-2 file:px-4 file:rounded file:border-0 file:bg-sky-50 file:text-sky-700 cursor-pointer" />
+                <img src={previewLogo} alt="Logo" onError={() => setLogoError(true)} className="h-20 w-auto border rounded-lg bg-gray-50 object-contain p-2" />
+                <div>
+                  <input type="file" accept="image/*" disabled={isProcessingLogo} onChange={handleLogoUpload} className="text-sm file:py-2 file:px-4 file:rounded file:border-0 file:bg-sky-50 file:text-sky-700 cursor-pointer disabled:opacity-50" />
+                  {isProcessingLogo && <p className="text-xs text-sky-600 mt-1 font-medium">Mengompresi & menyimpan logo ke Firebase...</p>}
+                </div>
               </div>
             </div>
             <div>
               <label className="block text-sm font-semibold mb-1">Nomor WhatsApp Admin</label>
-              <input type="text" value={formData.adminPhone} onChange={e=>setFormData({...formData, adminPhone: e.target.value})} className="w-full border p-3 rounded-lg" placeholder="Contoh: 085709631793" required />
+              <input type="text" value={formData.adminPhone} onChange={e=>handleFieldChange('adminPhone', e.target.value)} className="w-full border p-3 rounded-lg" placeholder="Contoh: 085709631793" required />
             </div>
             <div>
               <label className="block text-sm font-semibold mb-1">Template WA Pendaftaran Baru</label>
-              <textarea value={formData.waRegTemplate} onChange={e=>setFormData({...formData, waRegTemplate: e.target.value})} className="w-full border p-3 rounded-lg h-24" required></textarea>
+              <textarea value={formData.waRegTemplate} onChange={e=>handleFieldChange('waRegTemplate', e.target.value)} className="w-full border p-3 rounded-lg h-24" required></textarea>
             </div>
             <div>
               <label className="block text-sm font-semibold mb-1">Template WA Balasan (Konfirmasi Akun)</label>
-              <textarea value={formData.waApproveTemplate} onChange={e=>setFormData({...formData, waApproveTemplate: e.target.value})} className="w-full border p-3 rounded-lg h-24" required></textarea>
+              <textarea value={formData.waApproveTemplate} onChange={e=>handleFieldChange('waApproveTemplate', e.target.value)} className="w-full border p-3 rounded-lg h-24" required></textarea>
             </div>
-            <button type="submit" disabled={isSaving} className="bg-black hover:bg-gray-800 text-white font-bold py-3 px-6 rounded-lg w-full md:w-auto shadow-md">
-              {isSaving ? 'Menyimpan...' : 'Simpan Pengaturan'}
+            <button type="submit" disabled={isSaving || isProcessingLogo} className="bg-black hover:bg-gray-800 text-white font-bold py-3 px-6 rounded-lg w-full md:w-auto shadow-md disabled:opacity-50">
+              {isSaving ? 'Menyimpan...' : isProcessingLogo ? 'Memproses Logo...' : 'Simpan Pengaturan'}
             </button>
           </form>
         </div>
