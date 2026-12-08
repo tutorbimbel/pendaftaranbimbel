@@ -14,12 +14,12 @@
   <!-- CDN html2pdf untuk Fitur Download PDF Langsung -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 </head>
-<body>
+<body class="bg-gradient-to-br from-white via-sky-50 to-yellow-50 min-h-screen">
   <div id="root"></div>
 
   <!-- WAJIB: data-type="module" agar bisa import Firebase SDK versi modern di dalam Babel -->
   <script type="text/babel" data-type="module">
-    const { useState, useEffect } = React;
+    const { useState, useEffect, useRef } = React;
 
     // --- IMPORT FIREBASE SDK ---
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
@@ -44,10 +44,11 @@
 
     // --- DEFAULT INITIAL DATA ---
     const DEFAULT_SETTINGS = {
-      logo: 'https://placehold.co/400x150/0ea5e9/ffffff?text=LOGO+BIMBEL',
+      logo: 'https://placehold.co/400x150/38bdf8/ffffff?text=LOGO+BIMBEL',
       adminPhone: '085709631793',
       waRegTemplate: 'Halo Admin, saya [NAMA] telah mendaftar [PAKET]. Berikut bukti pembayarannya dengan nominal Rp[NOMINAL]. Mohon segera diproses.',
-      waApproveTemplate: 'Selamat akun anda telah aktif. Berikut adalah\nUsername: [USERNAME]\nPassword: [PASSWORD]\n\nYang dapat digunakan untuk login. Apabila ada kendala segera hubungi admin.'
+      waApproveTemplate: 'Selamat akun anda telah aktif. Berikut adalah\nUsername: [USERNAME]\nPassword: [PASSWORD]\n\nYang dapat digunakan untuk login. Apabila ada kendala segera hubungi admin.',
+      packageDiscounts: {}
     };
 
     // Helper: Format 08 menjadi 62 khusus untuk link API WA agar tidak error saat dialihkan ke WA
@@ -68,6 +69,49 @@
         return 'Koneksi ke Firebase terputus. Periksa jaringan internet Anda.';
       }
       return err.message || 'Terjadi kesalahan koneksi database.';
+    };
+
+    // Helper: Hitung harga efektif paket berdasarkan pengaturan diskon dan batas waktu
+    const getEffectivePackagePrice = (pkg, settings, nowMs = Date.now()) => {
+      const originalPrice = Number(pkg?.price || 0);
+      const disc = settings?.packageDiscounts?.[pkg?.id];
+      if (!disc || !disc.enabled) {
+        return { originalPrice, finalPrice: originalPrice, hasDiscount: false, endAt: null, endTimeMs: null };
+      }
+      const discPrice = Number(disc.discountPrice);
+      const hasValidPrice = disc.discountPrice !== '' && !Number.isNaN(discPrice) && discPrice >= 0 && discPrice < originalPrice;
+      const endTimeMs = disc.endAt ? new Date(disc.endAt).getTime() : null;
+      const notExpired = endTimeMs !== null && !Number.isNaN(endTimeMs) && nowMs <= endTimeMs;
+
+      if (hasValidPrice && notExpired) {
+        return {
+          originalPrice,
+          finalPrice: discPrice,
+          hasDiscount: true,
+          endAt: disc.endAt,
+          endTimeMs
+        };
+      }
+      return { originalPrice, finalPrice: originalPrice, hasDiscount: false, endAt: null, endTimeMs: null };
+    };
+
+    // Helper: Ambil harga final historis dari data pendaftar (agar tidak berubah saat harga paket diubah)
+    const getLockedRegistrationPrice = (reg, packages) => {
+      if (reg && reg.packagePrice !== undefined && reg.packagePrice !== null) {
+        return Number(reg.packagePrice);
+      }
+      const pkg = packages.find(p => p.id === reg?.packageId);
+      return pkg ? Number(pkg.price || 0) : 0;
+    };
+
+    // Helper: Hitung info kuota paket
+    const getQuotaInfo = (pkg, registrations) => {
+      const registeredCount = registrations.filter(r => r.packageId === pkg.id).length;
+      const hasLimit = pkg.quota !== null && pkg.quota !== undefined && pkg.quota !== '' && Number(pkg.quota) > 0;
+      const quotaLimit = hasLimit ? Number(pkg.quota) : null;
+      const remaining = hasLimit ? Math.max(0, quotaLimit - registeredCount) : null;
+      const isFull = hasLimit && registeredCount >= quotaLimit;
+      return { registeredCount, hasLimit, quotaLimit, remaining, isFull };
     };
 
     // --- FUNGSI GLOBAL DOWNLOAD PDF ---
@@ -122,32 +166,27 @@
           checkAllLoaded();
         };
 
+        const mapSettingsData = (data = {}) => ({
+          logo: data.logo && data.logo.trim() !== '' ? data.logo : DEFAULT_SETTINGS.logo,
+          adminPhone: data.adminPhone ?? DEFAULT_SETTINGS.adminPhone,
+          waRegTemplate: data.waRegTemplate ?? DEFAULT_SETTINGS.waRegTemplate,
+          waApproveTemplate: data.waApproveTemplate ?? DEFAULT_SETTINGS.waApproveTemplate,
+          packageDiscounts: data.packageDiscounts || {}
+        });
+
         const unsubSettings = onSnapshot(
           doc(db, "settings", "global"),
           async (docSnap) => {
             if (!isMounted) return;
             setDbError(null);
             if (docSnap.exists()) {
-              const data = docSnap.data() || {};
-              setSettings({
-                logo: data.logo && data.logo.trim() !== '' ? data.logo : DEFAULT_SETTINGS.logo,
-                adminPhone: data.adminPhone ?? DEFAULT_SETTINGS.adminPhone,
-                waRegTemplate: data.waRegTemplate ?? DEFAULT_SETTINGS.waRegTemplate,
-                waApproveTemplate: data.waApproveTemplate ?? DEFAULT_SETTINGS.waApproveTemplate
-              });
+              setSettings(mapSettingsData(docSnap.data() || {}));
             } else if (!docSnap.metadata.fromCache) {
-              // Pastikan ke server sebelum inisialisasi agar tidak pernah menimpa data yang sudah ada
               try {
                 const serverSnap = await getDocFromServer(doc(db, "settings", "global"));
                 if (!isMounted) return;
                 if (serverSnap.exists()) {
-                  const data = serverSnap.data() || {};
-                  setSettings({
-                    logo: data.logo && data.logo.trim() !== '' ? data.logo : DEFAULT_SETTINGS.logo,
-                    adminPhone: data.adminPhone ?? DEFAULT_SETTINGS.adminPhone,
-                    waRegTemplate: data.waRegTemplate ?? DEFAULT_SETTINGS.waRegTemplate,
-                    waApproveTemplate: data.waApproveTemplate ?? DEFAULT_SETTINGS.waApproveTemplate
-                  });
+                  setSettings(mapSettingsData(serverSnap.data() || {}));
                 } else {
                   await setDoc(doc(db, "settings", "global"), DEFAULT_SETTINGS, { merge: true });
                 }
@@ -210,19 +249,29 @@
       };
 
       if (loading) {
-        return <div className="min-h-screen flex items-center justify-center bg-slate-50 font-bold text-sky-600 text-xl">Memuat Database...</div>;
+        return (
+          <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-white via-sky-100 to-yellow-100 font-bold text-sky-700 text-xl">
+            Memuat Database...
+          </div>
+        );
       }
 
       return (
-        <div className="min-h-screen bg-slate-50 text-gray-900 font-sans selection:bg-yellow-300">
+        <div className="min-h-screen bg-gradient-to-br from-white via-sky-50 to-yellow-50 text-slate-800 font-sans selection:bg-yellow-200 selection:text-slate-900">
           {dbError && (
-            <div className="bg-red-600 text-white text-center text-sm py-2 px-4 font-medium no-print">
+            <div className="bg-rose-600 text-white text-center text-sm py-2 px-4 font-medium no-print">
               Peringatan Database: {dbError}
             </div>
           )}
 
           {toast && (
-            <div className={`fixed top-5 left-1/2 transform -translate-x-1/2 z-50 px-6 py-3 rounded-full shadow-lg text-white font-medium transition-all ${toast.type === 'error' ? 'bg-red-500' : toast.type === 'success' ? 'bg-green-500' : 'bg-sky-500'}`}>
+            <div className={`fixed top-5 left-1/2 transform -translate-x-1/2 z-50 px-6 py-3 rounded-full shadow-lg font-semibold transition-all border ${
+              toast.type === 'error'
+                ? 'bg-rose-500 text-white border-rose-400'
+                : toast.type === 'success'
+                ? 'bg-emerald-500 text-white border-emerald-400'
+                : 'bg-gradient-to-r from-sky-500 to-sky-400 text-white border-sky-300'
+            }`}>
               {toast.msg}
             </div>
           )}
@@ -232,6 +281,7 @@
               settings={settings} 
               packages={packages} 
               payments={payments} 
+              registrations={registrations}
               changeView={setView} 
               showToast={showToast}
             />
@@ -254,12 +304,13 @@
     // ==========================================
     // USER VIEW (FRONTEND)
     // ==========================================
-    function UserView({ settings, packages, payments, changeView, showToast }) {
+    function UserView({ settings, packages, payments, registrations, changeView, showToast }) {
       const [formData, setFormData] = useState({
         name: '', userWa: '', address: '', packageId: '', paymentId: '', receipt: '', agree: false
       });
       const [isSubmitting, setIsSubmitting] = useState(false);
       const [logoError, setLogoError] = useState(false);
+      const [nowMs, setNowMs] = useState(Date.now());
       
       const [isSuccess, setIsSuccess] = useState(false);
       const [waUrl, setWaUrl] = useState('');
@@ -267,10 +318,21 @@
       const selectedPackage = packages.find(p => p.id === formData.packageId);
       const selectedPayment = payments.find(p => p.id === formData.paymentId);
 
+      // Update waktu tiap 1 detik agar diskon otomatis reset tepat saat batas tanggal & jam terlewati
+      useEffect(() => {
+        const timer = setInterval(() => {
+          setNowMs(Date.now());
+        }, 1000);
+        return () => clearInterval(timer);
+      }, []);
+
       // Reset status error gambar setiap kali URL/data logo dari Firebase berubah
       useEffect(() => {
         setLogoError(false);
       }, [settings.logo]);
+
+      const selectedPriceInfo = selectedPackage ? getEffectivePackagePrice(selectedPackage, settings, nowMs) : null;
+      const selectedQuotaInfo = selectedPackage ? getQuotaInfo(selectedPackage, registrations) : null;
 
       const handleImageCompress = (e) => {
         const file = e.target.files[0];
@@ -321,6 +383,19 @@
           return;
         }
 
+        if (!selectedPackage) {
+          showToast('Paket yang dipilih tidak ditemukan.', 'error');
+          return;
+        }
+
+        const latestQuota = getQuotaInfo(selectedPackage, registrations);
+        if (latestQuota.isFull) {
+          showToast('Maaf, kuota pendaftaran untuk paket ini sudah penuh!', 'error');
+          return;
+        }
+
+        const latestPrice = getEffectivePackagePrice(selectedPackage, settings, Date.now());
+
         setIsSubmitting(true);
         const newRegRef = doc(collection(db, "registrations"));
         const newRegId = newRegRef.id;
@@ -328,6 +403,11 @@
           id: newRegId,
           date: new Date().toISOString(),
           ...formData,
+          packageName: selectedPackage.name,
+          packagePrice: latestPrice.finalPrice,
+          originalPrice: latestPrice.originalPrice,
+          isDiscounted: latestPrice.hasDiscount,
+          paymentType: selectedPayment ? selectedPayment.type : '',
           status: 'pending',
           isDeletedRevenue: false
         };
@@ -339,8 +419,8 @@
           
           let waMsg = settings.waRegTemplate
             .replace(/\[NAMA\]/g, formData.name)
-            .replace(/\[PAKET\]/g, selectedPackage?.name || '-')
-            .replace(/\[NOMINAL\]/g, selectedPackage?.price.toLocaleString('id-ID') || '0');
+            .replace(/\[PAKET\]/g, selectedPackage.name || '-')
+            .replace(/\[NOMINAL\]/g, latestPrice.finalPrice.toLocaleString('id-ID') || '0');
           
           const generatedWaUrl = `https://api.whatsapp.com/send?phone=${formatWaNumber(settings.adminPhone)}&text=${encodeURIComponent(waMsg)}`;
           
@@ -360,7 +440,7 @@
 
       return (
         <div className="pb-24">
-          <header className="bg-white shadow-sm sticky top-0 z-40 border-b-4 border-yellow-400">
+          <header className="bg-gradient-to-r from-white via-sky-50/90 to-yellow-50/90 backdrop-blur-md shadow-sm sticky top-0 z-40 border-b-4 border-yellow-300">
             <div className="max-w-4xl mx-auto px-4 py-4 flex justify-center">
               <img 
                 src={displayLogo} 
@@ -372,102 +452,142 @@
           </header>
 
           <main className="max-w-3xl mx-auto px-4 mt-8">
-            <div className="bg-white rounded-2xl shadow-xl overflow-hidden border border-sky-100">
-              <div className="bg-sky-500 p-6 text-center text-white">
-                <h1 className="text-2xl font-bold tracking-wide">Formulir Pendaftaran Bimbel</h1>
-                {!isSuccess && <p className="text-sky-100 mt-1">Lihat Informasi Paket yang Tersedia di Bagian Bawah.</p>}
+            <div className="bg-white/95 rounded-2xl shadow-xl shadow-sky-100/70 overflow-hidden border border-sky-200">
+              <div className="bg-gradient-to-r from-sky-200 via-white to-yellow-200 p-6 text-center border-b-2 border-yellow-300">
+                <h1 className="text-2xl font-extrabold tracking-wide text-slate-900">Formulir Pendaftaran Bimbel</h1>
+                {!isSuccess && <p className="text-slate-700 mt-1 text-sm font-medium">Lihat Informasi Paket yang Tersedia di Bagian Bawah.</p>}
               </div>
               
               {isSuccess ? (
-                <div className="p-8 text-center space-y-6">
-                  <div className="w-24 h-24 bg-green-100 text-green-500 rounded-full flex items-center justify-center mx-auto mb-4">
+                <div className="p-8 text-center space-y-6 bg-gradient-to-b from-white to-sky-50/50">
+                  <div className="w-24 h-24 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mx-auto mb-4 border-2 border-emerald-200">
                     <svg className="w-12 h-12" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7"></path></svg>
                   </div>
-                  <h2 className="text-2xl font-bold text-gray-800">Selamat, pendaftaran Anda telah berhasil dikirim</h2>
-                  <p className="text-gray-600 px-4">Apakah Anda setuju untuk melanjutkan verifikasi ke WhatsApp Admin agar pendaftaran Anda dapat segera diproses?</p>
+                  <h2 className="text-2xl font-bold text-slate-900">Selamat, pendaftaran Anda telah berhasil dikirim</h2>
+                  <p className="text-slate-600 px-4">Apakah Anda setuju untuk melanjutkan verifikasi ke WhatsApp Admin agar pendaftaran Anda dapat segera diproses?</p>
                   
                   <div className="flex flex-col sm:flex-row justify-center gap-4 mt-8">
                     <button 
                       onClick={() => window.open(waUrl, '_blank')} 
-                      className="bg-green-500 hover:bg-green-600 text-white font-bold py-3 px-8 rounded-xl shadow-lg transition transform hover:-translate-y-1 flex items-center justify-center gap-2"
+                      className="bg-emerald-500 hover:bg-emerald-600 text-white font-bold py-3 px-8 rounded-xl shadow-lg transition transform hover:-translate-y-1 flex items-center justify-center gap-2"
                     >
                       <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path></svg>
                       Setuju & Verifikasi WhatsApp
                     </button>
                     <button 
                       onClick={() => setIsSuccess(false)} 
-                      className="bg-gray-200 hover:bg-gray-300 text-gray-800 font-bold py-3 px-8 rounded-xl shadow transition"
+                      className="bg-gradient-to-r from-sky-100 to-yellow-100 hover:from-sky-200 hover:to-yellow-200 text-slate-800 font-bold py-3 px-8 rounded-xl shadow border border-sky-200 transition"
                     >
                       Tidak, Tetap di Sini
                     </button>
                   </div>
                 </div>
               ) : (
-                <form onSubmit={handleSubmit} className="p-6 md:p-8 space-y-6">
+                <form onSubmit={handleSubmit} className="p-6 md:p-8 space-y-6 bg-gradient-to-b from-white via-white to-sky-50/40">
                   <div>
-                    <label className="block text-sm font-semibold text-gray-700 mb-2">1. Nama Lengkap <span className="text-red-500">*</span></label>
-                    <input type="text" required value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} className="w-full px-4 py-3 rounded-lg border border-gray-300 focus:ring-2 focus:ring-sky-500 focus:border-sky-500 transition" placeholder="Masukkan nama lengkap Anda" />
+                    <label className="block text-sm font-semibold text-slate-800 mb-2">1. Nama Lengkap <span className="text-rose-500">*</span></label>
+                    <input type="text" required value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} className="w-full px-4 py-3 rounded-lg border border-sky-200 bg-white focus:ring-2 focus:ring-sky-400 focus:border-sky-400 transition" placeholder="Masukkan nama lengkap Anda" />
                   </div>
 
                   <div>
-                    <label className="block text-sm font-semibold text-gray-700 mb-2">2. Nomor WhatsApp Aktif (Gunakan awalan 08) <span className="text-red-500">*</span></label>
-                    <input type="text" required value={formData.userWa} onChange={e => setFormData({...formData, userWa: e.target.value})} className="w-full px-4 py-3 rounded-lg border border-gray-300 focus:ring-2 focus:ring-sky-500 focus:border-sky-500 transition" placeholder="Contoh: 085709631793" />
+                    <label className="block text-sm font-semibold text-slate-800 mb-2">2. Nomor WhatsApp Aktif (Gunakan awalan 08) <span className="text-rose-500">*</span></label>
+                    <input type="text" required value={formData.userWa} onChange={e => setFormData({...formData, userWa: e.target.value})} className="w-full px-4 py-3 rounded-lg border border-sky-200 bg-white focus:ring-2 focus:ring-sky-400 focus:border-sky-400 transition" placeholder="Contoh: 085709631793" />
                   </div>
 
                   <div>
-                    <label className="block text-sm font-semibold text-gray-700 mb-2">3. Alamat Lengkap <span className="text-red-500">*</span></label>
-                    <textarea required value={formData.address} onChange={e => setFormData({...formData, address: e.target.value})} className="w-full px-4 py-3 rounded-lg border border-gray-300 focus:ring-2 focus:ring-sky-500 bg-white h-24" placeholder="Masukkan alamat domisili lengkap Anda"></textarea>
+                    <label className="block text-sm font-semibold text-slate-800 mb-2">3. Alamat Lengkap <span className="text-rose-500">*</span></label>
+                    <textarea required value={formData.address} onChange={e => setFormData({...formData, address: e.target.value})} className="w-full px-4 py-3 rounded-lg border border-sky-200 focus:ring-2 focus:ring-sky-400 focus:border-sky-400 bg-white h-24" placeholder="Masukkan alamat domisili lengkap Anda"></textarea>
                   </div>
 
                   <div>
-                    <label className="block text-sm font-semibold text-gray-700 mb-2">4. Pilihan Paket <span className="text-red-500">*</span></label>
-                    <select required value={formData.packageId} onChange={e => setFormData({...formData, packageId: e.target.value})} className="w-full px-4 py-3 rounded-lg border border-gray-300 focus:ring-2 focus:ring-sky-500 bg-white">
+                    <label className="block text-sm font-semibold text-slate-800 mb-2">4. Pilihan Paket <span className="text-rose-500">*</span></label>
+                    <select required value={formData.packageId} onChange={e => setFormData({...formData, packageId: e.target.value})} className="w-full px-4 py-3 rounded-lg border border-sky-200 focus:ring-2 focus:ring-sky-400 bg-white text-slate-800">
                       <option value="">-- Pilih Paket Bimbel --</option>
-                      {packages.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                      {packages.map(p => {
+                        const q = getQuotaInfo(p, registrations);
+                        return (
+                          <option key={p.id} value={p.id} disabled={q.isFull}>
+                            {p.name}
+                          </option>
+                        );
+                      })}
                     </select>
-                    {selectedPackage && (
-                      <div className="mt-3 p-4 bg-yellow-50 border border-yellow-200 rounded-lg flex justify-between items-center">
-                        <span className="text-yellow-800 font-medium">Nominal yang harus dibayar:</span>
-                        <span className="text-2xl font-bold text-gray-900">Rp {selectedPackage.price.toLocaleString('id-ID')}</span>
+
+                    {selectedPackage && selectedPriceInfo && (
+                      <div className="mt-3 p-4 bg-gradient-to-r from-yellow-50 via-white to-sky-50 border border-yellow-300 rounded-xl shadow-sm space-y-2">
+                        <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2">
+                          <div>
+                            <span className="text-slate-800 font-semibold block">Nominal yang harus dibayar:</span>
+                            {selectedPriceInfo.hasDiscount && (
+                              <div className="flex flex-wrap items-center gap-2 mt-1">
+                                <span className="inline-block bg-yellow-200 text-slate-900 text-xs font-bold px-2.5 py-0.5 rounded-full border border-yellow-300">
+                                  Harga Diskon Aktif
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                          <div className="text-left sm:text-right">
+                            {selectedPriceInfo.hasDiscount ? (
+                              <div>
+                                <span className="text-sm text-slate-400 line-through block font-semibold">
+                                  Rp {selectedPriceInfo.originalPrice.toLocaleString('id-ID')}
+                                </span>
+                                <span className="text-2xl font-extrabold text-sky-700">
+                                  Rp {selectedPriceInfo.finalPrice.toLocaleString('id-ID')}
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="text-2xl font-extrabold text-slate-900">
+                                Rp {selectedPriceInfo.finalPrice.toLocaleString('id-ID')}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+
                       </div>
                     )}
                   </div>
 
                   <div>
-                    <label className="block text-sm font-semibold text-gray-700 mb-2">5. Metode Pembayaran <span className="text-red-500">*</span></label>
-                    <select required value={formData.paymentId} onChange={e => setFormData({...formData, paymentId: e.target.value})} className="w-full px-4 py-3 rounded-lg border border-gray-300 focus:ring-2 focus:ring-sky-500 bg-white">
+                    <label className="block text-sm font-semibold text-slate-800 mb-2">5. Metode Pembayaran <span className="text-rose-500">*</span></label>
+                    <select required value={formData.paymentId} onChange={e => setFormData({...formData, paymentId: e.target.value})} className="w-full px-4 py-3 rounded-lg border border-sky-200 focus:ring-2 focus:ring-sky-400 bg-white text-slate-800">
                       <option value="">-- Pilih Bank / E-Wallet --</option>
                       {payments.map(p => <option key={p.id} value={p.id}>{p.type}</option>)}
                     </select>
                     {selectedPayment && (
-                      <div className="mt-3 p-4 bg-gray-50 border border-gray-200 rounded-lg">
-                        <p className="text-sm text-gray-500 mb-1">Tujuan Transfer:</p>
-                        <p className="text-lg font-bold text-black mb-3">{selectedPayment.account}</p>
-                        <p className="text-sm text-gray-500 mb-1">Cara Pembayaran:</p>
-                        <p className="text-sm text-gray-700 bg-white p-3 rounded border border-gray-200">{selectedPayment.instructions}</p>
+                      <div className="mt-3 p-4 bg-gradient-to-br from-sky-50 to-white border border-sky-200 rounded-xl">
+                        <p className="text-sm text-sky-800 font-medium mb-1">Tujuan Transfer:</p>
+                        <p className="text-lg font-bold text-slate-900 mb-3">{selectedPayment.account}</p>
+                        <p className="text-sm text-sky-800 font-medium mb-1">Cara Pembayaran:</p>
+                        <p className="text-sm text-slate-700 bg-white p-3 rounded-lg border border-sky-100">{selectedPayment.instructions}</p>
                       </div>
                     )}
                   </div>
 
                   <div>
-                    <label className="block text-sm font-semibold text-gray-700 mb-2">6. Upload Bukti Transfer <span className="text-red-500">*</span></label>
-                    <input type="file" required accept="image/png, image/jpeg, image/jpg" onChange={handleImageCompress} className="block w-full text-sm text-gray-500 file:mr-4 file:py-2.5 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-sky-50 file:text-sky-700 hover:file:bg-sky-100 border border-gray-300 rounded-lg p-1" />
-                    <p className="text-xs text-gray-500 mt-2">* Format PNG/JPG/JPEG. Maksimal 2MB.</p>
+                    <label className="block text-sm font-semibold text-slate-800 mb-2">6. Upload Bukti Transfer <span className="text-rose-500">*</span></label>
+                    <input type="file" required accept="image/png, image/jpeg, image/jpg" onChange={handleImageCompress} className="block w-full text-sm text-slate-600 file:mr-4 file:py-2.5 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-sky-100 file:text-sky-800 hover:file:bg-sky-200 border border-sky-200 bg-white rounded-lg p-1" />
+                    <p className="text-xs text-slate-500 mt-2">* Format PNG/JPG/JPEG. Maksimal 2MB.</p>
                     {formData.receipt && (
                       <div className="mt-3">
-                        <img src={formData.receipt} alt="Preview Bukti" className="h-32 rounded-lg border shadow-sm object-cover" />
+                        <img src={formData.receipt} alt="Preview Bukti" className="h-32 rounded-lg border border-sky-200 shadow-sm object-cover" />
                       </div>
                     )}
                   </div>
 
-                  <div className="pt-4 border-t border-gray-200">
+                  <div className="pt-4 border-t border-sky-100">
                     <label className="flex items-start space-x-3 cursor-pointer">
-                      <input type="checkbox" required checked={formData.agree} onChange={e => setFormData({...formData, agree: e.target.checked})} className="mt-1 w-5 h-5 text-sky-500 border-gray-300 rounded focus:ring-sky-500" />
-                      <span className="text-sm text-gray-700">Saya menyetujui dan memahami semua persyaratan dan kebijakan yang berlaku.</span>
+                      <input type="checkbox" required checked={formData.agree} onChange={e => setFormData({...formData, agree: e.target.checked})} className="mt-1 w-5 h-5 text-sky-500 border-sky-300 rounded focus:ring-sky-400" />
+                      <span className="text-sm text-slate-700">Saya menyetujui dan memahami semua persyaratan dan kebijakan yang berlaku.</span>
                     </label>
                   </div>
 
-                  <button type="submit" disabled={!formData.agree || isSubmitting} className="w-full bg-yellow-400 hover:bg-yellow-500 text-black font-bold py-4 rounded-xl shadow-lg transition transform hover:-translate-y-1 disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none text-lg">
+                  <button 
+                    type="submit" 
+                    disabled={!formData.agree || isSubmitting || selectedQuotaInfo?.isFull} 
+                    className="w-full bg-gradient-to-r from-yellow-300 via-yellow-400 to-amber-300 hover:from-yellow-400 hover:to-amber-400 text-slate-900 font-extrabold py-4 rounded-xl shadow-lg shadow-yellow-200/70 border border-yellow-400/50 transition transform hover:-translate-y-0.5 disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none text-lg"
+                  >
                     {isSubmitting ? 'Menyimpan...' : 'Kirim Pendaftaran'}
                   </button>
                 </form>
@@ -475,23 +595,48 @@
             </div>
 
             <div className="mt-12">
-              <h2 className="text-xl font-bold text-center text-gray-900 mb-6">Paket Yang Tersedia</h2>
+              <h2 className="text-xl font-extrabold text-center text-slate-900 mb-6">Paket Yang Tersedia</h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
-                {packages.map(pkg => (
-                  <div key={pkg.id} className="bg-white p-6 rounded-2xl shadow-md border-t-4 border-sky-500 flex flex-col h-full">
-                    <h3 className="text-lg font-bold text-black mb-2">{pkg.name}</h3>
-                    <p className="text-gray-600 text-sm mb-4 flex-grow">{pkg.desc}</p>
-                    <div className="mt-auto pt-4 border-t border-gray-100 text-xl font-extrabold text-sky-600">
-                      Rp {pkg.price.toLocaleString('id-ID')}
+                {packages.map(pkg => {
+                  const pInfo = getEffectivePackagePrice(pkg, settings, nowMs);
+                  return (
+                    <div key={pkg.id} className="bg-gradient-to-br from-white via-white to-sky-50 p-6 rounded-2xl shadow-md border border-sky-200 border-t-4 border-t-sky-400 flex flex-col h-full transition hover:shadow-lg">
+                      <h3 className="text-lg font-bold text-slate-900 mb-2">{pkg.name}</h3>
+                      <p className="text-slate-600 text-sm mb-4 flex-grow">{pkg.desc}</p>
+                      <div className="mt-auto pt-4 border-t border-sky-100 flex items-end justify-between gap-2">
+                        <div>
+                          {pInfo.hasDiscount ? (
+                            <div>
+                              <span className="text-xs text-slate-400 line-through block font-semibold">
+                                Rp {pInfo.originalPrice.toLocaleString('id-ID')}
+                              </span>
+                              <span className="text-xl font-extrabold text-sky-700">
+                                Rp {pInfo.finalPrice.toLocaleString('id-ID')}
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="text-xl font-extrabold text-sky-700">
+                              Rp {pInfo.finalPrice.toLocaleString('id-ID')}
+                            </span>
+                          )}
+                        </div>
+                        {pInfo.hasDiscount && (
+                          <div className="text-right">
+                            <span className="inline-block bg-yellow-200 text-slate-900 text-[11px] font-bold px-2 py-0.5 rounded-full">
+                              Diskon
+                            </span>
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
-                {packages.length === 0 && <p className="text-gray-500 text-center col-span-2">Belum ada paket tersedia.</p>}
+                  );
+                })}
+                {packages.length === 0 && <p className="text-slate-500 text-center col-span-2">Belum ada paket tersedia.</p>}
               </div>
             </div>
           </main>
 
-          <button onClick={() => changeView('admin')} className="fixed bottom-6 right-6 bg-black hover:bg-gray-800 text-white p-4 rounded-full shadow-2xl transition transform hover:scale-110 flex items-center justify-center group" title="Panel Admin">
+          <button onClick={() => changeView('admin')} className="fixed bottom-6 right-6 bg-gradient-to-r from-sky-500 to-sky-400 hover:from-sky-600 hover:to-sky-500 text-white p-4 rounded-full shadow-2xl border-2 border-yellow-300 transition transform hover:scale-110 flex items-center justify-center group" title="Panel Admin">
             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></svg>
           </button>
         </div>
@@ -504,18 +649,105 @@
     function AdminView({ isLoggedIn, setIsLoggedIn, changeView, settings, packages, payments, registrations, showToast }) {
       const [pin, setPin] = useState('');
       const [activeTab, setActiveTab] = useState('dashboard');
+      const backfilledIdsRef = useRef(new Set());
+      const resettingDiscountsRef = useRef(false);
+
+      // Otomatis reset diskon yang sudah melewati batas tanggal & jam pada database saat admin aktif
+      useEffect(() => {
+        if (!isLoggedIn) return;
+        const checkAndResetExpiredDiscounts = async () => {
+          if (resettingDiscountsRef.current) return;
+          const currentDiscounts = settings.packageDiscounts || {};
+          const now = Date.now();
+          let hasExpired = false;
+          const updatedDiscounts = { ...currentDiscounts };
+
+          Object.keys(updatedDiscounts).forEach(pkgId => {
+            const d = updatedDiscounts[pkgId];
+            if (d && d.enabled && d.endAt) {
+              const endMs = new Date(d.endAt).getTime();
+              if (!Number.isNaN(endMs) && now > endMs) {
+                hasExpired = true;
+                updatedDiscounts[pkgId] = {
+                  enabled: false,
+                  discountPrice: '',
+                  endAt: ''
+                };
+              }
+            }
+          });
+
+          if (hasExpired) {
+            resettingDiscountsRef.current = true;
+            try {
+              await setDoc(doc(db, "settings", "global"), {
+                packageDiscounts: updatedDiscounts,
+                updatedAt: new Date().toISOString()
+              }, { merge: true });
+              showToast('Diskon yang melewati batas waktu otomatis direset ke harga awal.', 'info');
+            } catch (err) {
+              console.error('Gagal mereset diskon kedaluwarsa:', err);
+            } finally {
+              resettingDiscountsRef.current = false;
+            }
+          }
+        };
+
+        checkAndResetExpiredDiscounts();
+        const interval = setInterval(checkAndResetExpiredDiscounts, 15000);
+        return () => clearInterval(interval);
+      }, [isLoggedIn, settings.packageDiscounts]);
+
+      // Amankan data pendaftaran lama yang belum punya field packagePrice/packageName/paymentType agar tidak ikut berubah saat pengaturan/paket diubah
+      useEffect(() => {
+        if (!isLoggedIn || packages.length === 0 || registrations.length === 0) return;
+        const missingFieldsRegs = registrations.filter(
+          r => (r.packagePrice === undefined || r.packagePrice === null || !r.packageName || !r.paymentType) && !backfilledIdsRef.current.has(r.id)
+        );
+        if (missingFieldsRegs.length === 0) return;
+
+        missingFieldsRegs.forEach(async (reg) => {
+          const pkg = packages.find(p => p.id === reg.packageId);
+          const pay = payments.find(p => p.id === reg.paymentId);
+          const updates = {};
+
+          if ((reg.packagePrice === undefined || reg.packagePrice === null) && pkg) {
+            updates.packagePrice = Number(pkg.price || 0);
+            updates.originalPrice = Number(pkg.price || 0);
+            updates.isDiscounted = false;
+          }
+          if (!reg.packageName && pkg) {
+            updates.packageName = pkg.name;
+          }
+          if (!reg.paymentType && pay) {
+            updates.paymentType = pay.type;
+          }
+
+          if (Object.keys(updates).length === 0) return;
+          backfilledIdsRef.current.add(reg.id);
+          try {
+            await updateDoc(doc(db, "registrations", reg.id), updates);
+          } catch (err) {
+            backfilledIdsRef.current.delete(reg.id);
+            console.error('Gagal mengunci data pendaftaran lama:', err);
+          }
+        });
+      }, [isLoggedIn, packages, payments, registrations]);
 
       if (!isLoggedIn) {
         return (
-          <div className="min-h-screen flex items-center justify-center bg-gray-900 p-4">
-            <div className="bg-white p-8 rounded-2xl shadow-2xl max-w-sm w-full text-center">
-              <h2 className="text-2xl font-bold text-black mb-6">Login Admin</h2>
+          <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-white via-sky-100 to-yellow-100 p-4">
+            <div className="bg-white/95 p-8 rounded-2xl shadow-2xl border border-sky-200 max-w-sm w-full text-center">
+              <div className="inline-block px-4 py-1 rounded-full bg-gradient-to-r from-sky-100 to-yellow-100 text-sky-800 text-xs font-bold mb-3 border border-sky-200">
+                ADMINISTRATOR
+              </div>
+              <h2 className="text-2xl font-extrabold text-slate-900 mb-6">Login Admin</h2>
               <input 
                 type="password" 
                 value={pin} 
                 onChange={e => setPin(e.target.value)} 
                 placeholder="Masukkan Password" 
-                className="w-full px-4 py-3 border rounded-lg text-center tracking-widest font-mono text-lg focus:ring-2 focus:ring-sky-500 mb-4" 
+                className="w-full px-4 py-3 border border-sky-200 rounded-lg text-center tracking-widest font-mono text-lg focus:ring-2 focus:ring-sky-400 mb-4" 
                 onKeyDown={e => e.key === 'Enter' && (pin === 'aam14' ? (setIsLoggedIn(true), showToast('Login berhasil', 'success')) : showToast('Password Salah!', 'error'))} 
               />
               <button 
@@ -523,22 +755,23 @@
                   if (pin === 'aam14') { setIsLoggedIn(true); showToast('Login berhasil', 'success'); }
                   else { showToast('Password Salah!', 'error'); }
                 }} 
-                className="w-full bg-sky-500 hover:bg-sky-600 text-white font-bold py-3 rounded-lg mb-4">
+                className="w-full bg-gradient-to-r from-sky-500 to-sky-400 hover:from-sky-600 hover:to-sky-500 text-white font-bold py-3 rounded-lg shadow-md mb-4 transition">
                 Masuk
               </button>
-              <button onClick={() => changeView('user')} className="text-sm text-gray-500 hover:text-black">Kembali ke Web</button>
+              <button onClick={() => changeView('user')} className="text-sm text-slate-600 hover:text-sky-700 font-medium">Kembali ke Web</button>
             </div>
           </div>
         );
       }
 
       return (
-        <div className="min-h-screen bg-gray-50 flex flex-col md:flex-row">
-          <aside className="w-full md:w-64 bg-gray-900 text-white flex flex-col min-h-screen no-print">
-            <div className="p-6 border-b border-gray-800">
-              <h2 className="text-xl font-bold text-yellow-400">Admin Panel</h2>
+        <div className="min-h-screen bg-gradient-to-br from-white via-sky-50 to-yellow-50 flex flex-col md:flex-row">
+          <aside className="w-full md:w-64 bg-gradient-to-b from-white via-sky-50 to-yellow-100/80 text-slate-800 border-r border-sky-200 flex flex-col md:min-h-screen no-print shadow-sm">
+            <div className="p-6 border-b border-sky-200 bg-gradient-to-r from-sky-100 via-white to-yellow-100">
+              <h2 className="text-xl font-extrabold text-sky-900">Admin Panel</h2>
+              <p className="text-xs text-slate-600 mt-0.5">Kelola Pendaftaran Bimbel</p>
             </div>
-            <nav className="flex-grow py-4">
+            <nav className="flex-grow py-4 space-y-1 px-2">
               {[
                 { id: 'dashboard', label: 'Verifikasi Pendaftar' },
                 { id: 'accounts', label: 'Riwayat Akun' },
@@ -547,13 +780,23 @@
                 { id: 'payments', label: 'Metode Pembayaran' },
                 { id: 'settings', label: 'Pengaturan Web' }
               ].map(tab => (
-                <button key={tab.id} onClick={() => setActiveTab(tab.id)} className={`w-full text-left px-6 py-3 transition ${activeTab === tab.id ? 'bg-sky-500 text-white border-l-4 border-yellow-400' : 'text-gray-400 hover:bg-gray-800 hover:text-white'}`}>
+                <button 
+                  key={tab.id} 
+                  onClick={() => setActiveTab(tab.id)} 
+                  className={`w-full text-left px-4 py-3 rounded-xl transition font-medium ${
+                    activeTab === tab.id 
+                      ? 'bg-gradient-to-r from-sky-200 via-sky-100 to-yellow-200 text-slate-900 font-bold border-l-4 border-sky-500 shadow-sm' 
+                      : 'text-slate-600 hover:bg-white/80 hover:text-sky-800'
+                  }`}
+                >
                   {tab.label}
                 </button>
               ))}
             </nav>
-            <div className="p-4 border-t border-gray-800">
-              <button onClick={() => changeView('user')} className="w-full bg-white text-black py-2 rounded font-semibold hover:bg-gray-200">Lihat Web</button>
+            <div className="p-4 border-t border-sky-200">
+              <button onClick={() => changeView('user')} className="w-full bg-gradient-to-r from-yellow-300 to-amber-300 hover:from-yellow-400 hover:to-amber-400 text-slate-900 py-2.5 rounded-xl font-bold shadow-sm transition">
+                Lihat Web
+              </button>
             </div>
           </aside>
 
@@ -561,9 +804,9 @@
             {activeTab === 'dashboard' && <AdminDashboard registrations={registrations} packages={packages} payments={payments} settings={settings} showToast={showToast} />}
             {activeTab === 'accounts' && <AdminAccounts registrations={registrations} packages={packages} showToast={showToast} />}
             {activeTab === 'revenue' && <AdminRevenue registrations={registrations} packages={packages} showToast={showToast} />}
-            {activeTab === 'packages' && <AdminPackages packages={packages} showToast={showToast} />}
+            {activeTab === 'packages' && <AdminPackages packages={packages} registrations={registrations} showToast={showToast} />}
             {activeTab === 'payments' && <AdminPayments payments={payments} showToast={showToast} />}
-            {activeTab === 'settings' && <AdminSettings settings={settings} showToast={showToast} />}
+            {activeTab === 'settings' && <AdminSettings settings={settings} packages={packages} showToast={showToast} />}
           </main>
         </div>
       );
@@ -643,131 +886,141 @@
         <div>
           <div className="flex flex-col md:flex-row justify-between items-start md:items-end mb-8 gap-4">
             <div>
-              <h2 className="text-2xl font-bold text-black mb-1">Verifikasi Pendaftar</h2>
-              <p className="text-gray-500">Cek bukti transfer dan buatkan akun untuk pendaftar.</p>
+              <h2 className="text-2xl font-extrabold text-slate-900 mb-1">Verifikasi Pendaftar</h2>
+              <p className="text-slate-600">Cek bukti transfer dan buatkan akun untuk pendaftar.</p>
             </div>
             <div className="flex gap-2">
-              <button onClick={handleClearAll} className="bg-red-500 text-white px-4 py-2 rounded shadow hover:bg-red-600 transition font-medium text-sm no-print">
+              <button onClick={handleClearAll} className="bg-rose-500 text-white px-4 py-2 rounded-lg shadow hover:bg-rose-600 transition font-medium text-sm no-print">
                  Hapus Semua Data
               </button>
-              <button onClick={() => downloadPDF('pdf-verifikasi', 'Tabel_Verifikasi_Pendaftar.pdf')} className="bg-black text-white px-4 py-2 rounded shadow hover:bg-gray-800 transition font-medium text-sm no-print">
+              <button onClick={() => downloadPDF('pdf-verifikasi', 'Tabel_Verifikasi_Pendaftar.pdf')} className="bg-gradient-to-r from-sky-500 to-sky-600 text-white px-4 py-2 rounded-lg shadow hover:from-sky-600 hover:to-sky-700 transition font-medium text-sm no-print">
                  Unduh PDF Tabel (Khusus Verified)
               </button>
             </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6 no-print">
-            <div className="bg-yellow-50 border border-yellow-200 p-5 rounded-xl shadow-sm flex items-center justify-between">
+            <div className="bg-gradient-to-r from-yellow-50 to-white border border-yellow-300 p-5 rounded-xl shadow-sm flex items-center justify-between">
               <div>
-                <h3 className="text-yellow-800 font-semibold text-sm">Belum Diverifikasi</h3>
-                <p className="text-3xl font-bold text-yellow-900 mt-1">{pendingCount}</p>
+                <h3 className="text-slate-700 font-semibold text-sm">Belum Diverifikasi</h3>
+                <p className="text-3xl font-extrabold text-amber-700 mt-1">{pendingCount}</p>
               </div>
             </div>
-            <div className="bg-green-50 border border-green-200 p-5 rounded-xl shadow-sm flex items-center justify-between">
+            <div className="bg-gradient-to-r from-sky-50 to-white border border-sky-200 p-5 rounded-xl shadow-sm flex items-center justify-between">
               <div>
-                <h3 className="text-green-800 font-semibold text-sm">Sudah Diverifikasi</h3>
-                <p className="text-3xl font-bold text-green-900 mt-1">{verifiedCount}</p>
+                <h3 className="text-slate-700 font-semibold text-sm">Sudah Diverifikasi</h3>
+                <p className="text-3xl font-extrabold text-sky-700 mt-1">{verifiedCount}</p>
               </div>
             </div>
           </div>
 
-          <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4 mb-6 flex flex-wrap gap-4 items-end no-print">
+          <div className="bg-white/95 rounded-xl shadow-sm border border-sky-200 p-4 mb-6 flex flex-wrap gap-4 items-end no-print">
             <div className="flex-1 min-w-[150px]">
-              <label className="block text-xs font-semibold text-gray-600 mb-1">Cari Nama</label>
-              <input type="text" value={filterName} onChange={e=>setFilterName(e.target.value)} className="w-full border rounded p-2 focus:ring-sky-500" placeholder="Ketik nama..." />
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Cari Nama</label>
+              <input type="text" value={filterName} onChange={e=>setFilterName(e.target.value)} className="w-full border border-sky-200 rounded-lg p-2 focus:ring-2 focus:ring-sky-400" placeholder="Ketik nama..." />
             </div>
             <div className="flex-1 min-w-[150px]">
-              <label className="block text-xs font-semibold text-gray-600 mb-1">Pilih Paket</label>
-              <select value={filterPkg} onChange={e=>setFilterPkg(e.target.value)} className="w-full border rounded p-2 focus:ring-sky-500">
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Pilih Paket</label>
+              <select value={filterPkg} onChange={e=>setFilterPkg(e.target.value)} className="w-full border border-sky-200 rounded-lg p-2 focus:ring-2 focus:ring-sky-400">
                 <option value="all">Semua Paket</option>
                 {packages.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
               </select>
             </div>
             <div className="flex-1 min-w-[150px]">
-              <label className="block text-xs font-semibold text-gray-600 mb-1">Tanggal Daftar</label>
-              <input type="date" value={filterDate} onChange={e=>setFilterDate(e.target.value)} className="w-full border rounded p-2 focus:ring-sky-500" />
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Tanggal Daftar</label>
+              <input type="date" value={filterDate} onChange={e=>setFilterDate(e.target.value)} className="w-full border border-sky-200 rounded-lg p-2 focus:ring-2 focus:ring-sky-400" />
             </div>
           </div>
 
           <div className="space-y-8">
-            <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
-              <div className="bg-yellow-50 p-4 border-b border-yellow-200">
-                <h3 className="text-lg font-bold text-yellow-900">Antrean Belum Diverifikasi</h3>
+            <div className="bg-white rounded-xl shadow-sm border border-sky-200 overflow-hidden">
+              <div className="bg-gradient-to-r from-yellow-100 via-yellow-50 to-white p-4 border-b border-yellow-200">
+                <h3 className="text-lg font-bold text-slate-900">Antrean Belum Diverifikasi</h3>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse min-w-[900px]">
                   <thead>
-                    <tr className="bg-gray-50 border-b border-gray-200">
-                      <th className="p-4 text-sm font-bold text-gray-700">Tgl & Identitas</th>
-                      <th className="p-4 text-sm font-bold text-gray-700">Alamat</th>
-                      <th className="p-4 text-sm font-bold text-gray-700">Paket</th>
-                      <th className="p-4 text-sm font-bold text-gray-700">Metode Bayar</th>
-                      <th className="p-4 text-sm font-bold text-gray-700">Bukti Transfer</th>
-                      <th className="p-4 text-sm font-bold text-gray-700 no-print text-center">Aksi</th>
+                    <tr className="bg-sky-50/70 border-b border-sky-100">
+                      <th className="p-4 text-sm font-bold text-slate-700">Tgl & Identitas</th>
+                      <th className="p-4 text-sm font-bold text-slate-700">Alamat</th>
+                      <th className="p-4 text-sm font-bold text-slate-700">Paket</th>
+                      <th className="p-4 text-sm font-bold text-slate-700">Metode Bayar</th>
+                      <th className="p-4 text-sm font-bold text-slate-700">Bukti Transfer</th>
+                      <th className="p-4 text-sm font-bold text-slate-700 no-print text-center">Aksi</th>
                     </tr>
                   </thead>
                   <tbody>
                     {pendingList.map(reg => {
                       const pkg = packages.find(p => p.id === reg.packageId);
                       const pay = payments.find(p => p.id === reg.paymentId);
+                      const regPrice = getLockedRegistrationPrice(reg, packages);
+                      const pkgName = reg.packageName || (pkg ? pkg.name : 'Terhapus');
+                      const payType = reg.paymentType || (pay ? pay.type : 'Lainnya');
                       return (
-                        <tr key={reg.id} className="border-b border-gray-100 hover:bg-gray-50">
+                        <tr key={reg.id} className="border-b border-sky-50 hover:bg-sky-50/40">
                           <td className="p-4 text-sm">
-                            <span className="text-gray-500 text-xs block mb-1">{new Date(reg.date).toLocaleDateString('id-ID')}</span>
-                            <strong className="text-gray-900 block">{reg.name}</strong>
-                            <span className="text-green-600 text-xs">{reg.userWa}</span>
+                            <span className="text-slate-500 text-xs block mb-1">{new Date(reg.date).toLocaleDateString('id-ID')}</span>
+                            <strong className="text-slate-900 block">{reg.name}</strong>
+                            <span className="text-emerald-600 text-xs font-medium">{reg.userWa}</span>
                           </td>
-                          <td className="p-4 text-sm text-gray-600 max-w-[200px] truncate" title={reg.address}>{reg.address}</td>
+                          <td className="p-4 text-sm text-slate-600 max-w-[200px] truncate" title={reg.address}>{reg.address}</td>
                           <td className="p-4 text-sm">
-                            <span className="text-sky-700 font-bold block">{pkg ? pkg.name : 'Terhapus'}</span>
-                            <span className="text-xs text-gray-500 bg-gray-100 px-2 py-0.5 rounded">Rp {pkg ? pkg.price.toLocaleString('id-ID') : '0'}</span>
+                            <span className="text-sky-700 font-bold block">{pkgName}</span>
+                            <span className="text-xs text-slate-700 bg-yellow-50 border border-yellow-200 px-2 py-0.5 rounded font-semibold">
+                              Rp {regPrice.toLocaleString('id-ID')}
+                            </span>
+                            {reg.isDiscounted && (
+                              <span className="ml-1 text-[10px] font-bold bg-sky-100 text-sky-800 px-1.5 py-0.5 rounded">Diskon</span>
+                            )}
                           </td>
-                          <td className="p-4 text-sm font-semibold">{pay ? pay.type : 'Lainnya'}</td>
+                          <td className="p-4 text-sm font-semibold text-slate-700">{payType}</td>
                           <td className="p-4">
-                            <button onClick={() => setPreviewImage(reg.receipt)} className="text-blue-600 text-sm hover:underline no-print bg-blue-50 px-2 py-1 rounded">Lihat Bukti</button>
+                            <button onClick={() => setPreviewImage(reg.receipt)} className="text-sky-700 text-sm hover:underline no-print bg-sky-50 border border-sky-200 px-2.5 py-1 rounded-lg font-medium">Lihat Bukti</button>
                           </td>
                           <td className="p-4 text-center no-print">
                              <div className="flex justify-center gap-2">
-                               <button onClick={() => setVerifyModal(reg)} className="bg-sky-500 hover:bg-sky-600 text-white text-xs px-3 py-1.5 rounded font-bold">Beri Akun</button>
-                               <button onClick={() => handleDeletePending(reg.id)} className="bg-red-500 hover:bg-red-600 text-white text-xs px-3 py-1.5 rounded font-bold">Hapus</button>
+                               <button onClick={() => setVerifyModal(reg)} className="bg-sky-500 hover:bg-sky-600 text-white text-xs px-3 py-1.5 rounded-lg font-bold">Beri Akun</button>
+                               <button onClick={() => handleDeletePending(reg.id)} className="bg-rose-500 hover:bg-rose-600 text-white text-xs px-3 py-1.5 rounded-lg font-bold">Hapus</button>
                              </div>
                           </td>
                         </tr>
                       )
                     })}
-                    {pendingList.length === 0 && <tr><td colSpan="6" className="p-8 text-center text-gray-500">Tidak ada antrean.</td></tr>}
+                    {pendingList.length === 0 && <tr><td colSpan="6" className="p-8 text-center text-slate-500">Tidak ada antrean.</td></tr>}
                   </tbody>
                 </table>
               </div>
             </div>
 
-            <div id="pdf-verifikasi" className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
-              <div className="bg-green-50 p-4 border-b border-green-200">
-                <h3 className="text-lg font-bold text-green-900">Riwayat Sudah Diverifikasi (Selesai)</h3>
+            <div id="pdf-verifikasi" className="bg-white rounded-xl shadow-sm border border-sky-200 overflow-hidden">
+              <div className="bg-gradient-to-r from-sky-100 via-sky-50 to-white p-4 border-b border-sky-200">
+                <h3 className="text-lg font-bold text-slate-900">Riwayat Sudah Diverifikasi (Selesai)</h3>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse min-w-[900px]">
                   <thead>
-                    <tr className="bg-gray-50 border-b border-gray-200">
-                      <th className="p-4 text-sm font-bold text-gray-700">Tgl & Identitas</th>
-                      <th className="p-4 text-sm font-bold text-gray-700">Paket</th>
-                      <th className="p-4 text-sm font-bold text-gray-700">Metode Bayar</th>
-                      <th className="p-4 text-sm font-bold text-gray-700">Status</th>
+                    <tr className="bg-sky-50/60 border-b border-sky-100">
+                      <th className="p-4 text-sm font-bold text-slate-700">Tgl & Identitas</th>
+                      <th className="p-4 text-sm font-bold text-slate-700">Paket</th>
+                      <th className="p-4 text-sm font-bold text-slate-700">Metode Bayar</th>
+                      <th className="p-4 text-sm font-bold text-slate-700">Status</th>
                     </tr>
                   </thead>
                   <tbody>
                     {verifiedList.map(reg => {
                       const pkg = packages.find(p => p.id === reg.packageId);
                       const pay = payments.find(p => p.id === reg.paymentId);
+                      const pkgName = reg.packageName || (pkg ? pkg.name : 'Terhapus');
+                      const payType = reg.paymentType || (pay ? pay.type : 'Lainnya');
                       return (
-                        <tr key={reg.id} className="border-b border-gray-100 opacity-80 hover:bg-gray-50">
+                        <tr key={reg.id} className="border-b border-sky-50 opacity-90 hover:bg-sky-50/40">
                           <td className="p-4 text-sm">
-                            <span className="text-gray-500 text-xs block mb-1">{new Date(reg.date).toLocaleDateString('id-ID')}</span>
-                            <strong className="text-gray-900 block">{reg.name}</strong>
+                            <span className="text-slate-500 text-xs block mb-1">{new Date(reg.date).toLocaleDateString('id-ID')}</span>
+                            <strong className="text-slate-900 block">{reg.name}</strong>
                           </td>
-                          <td className="p-4 text-sm text-sky-700 font-bold">{pkg ? pkg.name : 'Terhapus'}</td>
-                          <td className="p-4 text-sm font-semibold">{pay ? pay.type : 'Lainnya'}</td>
-                          <td className="p-4"><span className="px-2 py-1 rounded text-xs font-bold bg-green-100 text-green-800">SELESAI</span></td>
+                          <td className="p-4 text-sm text-sky-700 font-bold">{pkgName}</td>
+                          <td className="p-4 text-sm font-semibold text-slate-700">{payType}</td>
+                          <td className="p-4"><span className="px-2 py-1 rounded text-xs font-bold bg-emerald-100 text-emerald-800">SELESAI</span></td>
                         </tr>
                       )
                     })}
@@ -779,30 +1032,30 @@
 
           {/* MODALS */}
           {previewImage && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm no-print">
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/75 backdrop-blur-sm no-print">
               <div className="relative max-w-4xl w-full h-full flex items-center justify-center">
-                <button onClick={() => setPreviewImage(null)} className="absolute top-4 right-4 md:-right-8 text-white hover:text-red-400 text-5xl font-bold transition">&times;</button>
-                <img src={previewImage} alt="Bukti" className="max-w-full max-h-[90vh] rounded-lg shadow-2xl object-contain border-4 border-white/20" />
+                <button onClick={() => setPreviewImage(null)} className="absolute top-4 right-4 md:-right-8 text-white hover:text-yellow-300 text-5xl font-bold transition">&times;</button>
+                <img src={previewImage} alt="Bukti" className="max-w-full max-h-[90vh] rounded-lg shadow-2xl object-contain border-4 border-white/30" />
               </div>
             </div>
           )}
 
           {verifyModal && (
-            <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4 no-print">
-              <div className="bg-white rounded-2xl shadow-2xl p-6 max-w-md w-full">
-                <h3 className="text-xl font-bold mb-4">Verifikasi & Buat Akun</h3>
+            <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4 no-print">
+              <div className="bg-white rounded-2xl shadow-2xl border border-sky-200 p-6 max-w-md w-full">
+                <h3 className="text-xl font-bold text-slate-900 mb-4">Verifikasi & Buat Akun</h3>
                 <form onSubmit={handleVerify}>
                   <div className="mb-4">
-                    <label className="block text-sm font-semibold mb-1">Buat Username</label>
-                    <input type="text" required value={verifyData.username} onChange={e=>setVerifyData({...verifyData, username: e.target.value})} className="w-full border rounded p-2 focus:ring-sky-500" />
+                    <label className="block text-sm font-semibold text-slate-700 mb-1">Buat Username</label>
+                    <input type="text" required value={verifyData.username} onChange={e=>setVerifyData({...verifyData, username: e.target.value})} className="w-full border border-sky-200 rounded-lg p-2.5 focus:ring-2 focus:ring-sky-400" />
                   </div>
                   <div className="mb-6">
-                    <label className="block text-sm font-semibold mb-1">Buat Password</label>
-                    <input type="text" required value={verifyData.password} onChange={e=>setVerifyData({...verifyData, password: e.target.value})} className="w-full border rounded p-2 focus:ring-sky-500" />
+                    <label className="block text-sm font-semibold text-slate-700 mb-1">Buat Password</label>
+                    <input type="text" required value={verifyData.password} onChange={e=>setVerifyData({...verifyData, password: e.target.value})} className="w-full border border-sky-200 rounded-lg p-2.5 focus:ring-2 focus:ring-sky-400" />
                   </div>
                   <div className="flex justify-end gap-2">
-                    <button type="button" onClick={() => setVerifyModal(null)} className="px-4 py-2 border rounded hover:bg-gray-100 font-medium">Batal</button>
-                    <button type="submit" className="px-4 py-2 bg-yellow-400 hover:bg-yellow-500 text-black font-bold rounded">Simpan & Kirim WA</button>
+                    <button type="button" onClick={() => setVerifyModal(null)} className="px-4 py-2 border border-sky-200 rounded-lg hover:bg-sky-50 font-medium text-slate-700">Batal</button>
+                    <button type="submit" className="px-4 py-2 bg-gradient-to-r from-yellow-300 to-amber-300 hover:from-yellow-400 hover:to-amber-400 text-slate-900 font-bold rounded-lg shadow">Simpan & Kirim WA</button>
                   </div>
                 </form>
               </div>
@@ -828,36 +1081,36 @@
       return (
         <div>
           <div className="flex justify-between items-end mb-8">
-            <div><h2 className="text-2xl font-bold">Riwayat Akun</h2></div>
+            <div><h2 className="text-2xl font-extrabold text-slate-900">Riwayat Akun</h2></div>
             <div className="flex gap-2">
-              <button onClick={handleClearAll} className="bg-red-500 text-white px-4 py-2 rounded text-sm no-print">Hapus Semua</button>
-              <button onClick={() => downloadPDF('pdf-accounts', 'Riwayat_Akun.pdf')} className="bg-black text-white px-4 py-2 rounded text-sm no-print">Unduh PDF</button>
+              <button onClick={handleClearAll} className="bg-rose-500 hover:bg-rose-600 text-white px-4 py-2 rounded-lg text-sm font-medium no-print">Hapus Semua</button>
+              <button onClick={() => downloadPDF('pdf-accounts', 'Riwayat_Akun.pdf')} className="bg-gradient-to-r from-sky-500 to-sky-600 text-white px-4 py-2 rounded-lg text-sm font-medium no-print">Unduh PDF</button>
             </div>
           </div>
-          <div id="pdf-accounts" className="bg-white rounded-xl shadow border overflow-hidden">
+          <div id="pdf-accounts" className="bg-white rounded-xl shadow border border-sky-200 overflow-hidden">
              <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="bg-sky-50">
-                    <th className="p-4 text-sm">Nama</th>
-                    <th className="p-4 text-sm">Paket</th>
-                    {/* Tambahan Fitur Waktu Bergabung */}
-                    <th className="p-4 text-sm bg-yellow-50">Waktu Bergabung</th>
-                    <th className="p-4 text-sm bg-yellow-50">Username</th>
-                    <th className="p-4 text-sm bg-yellow-50">Password</th>
+                  <tr className="bg-sky-100/70">
+                    <th className="p-4 text-sm font-bold text-slate-800">Nama</th>
+                    <th className="p-4 text-sm font-bold text-slate-800">Paket</th>
+                    <th className="p-4 text-sm font-bold text-slate-800 bg-yellow-100/70">Waktu Bergabung</th>
+                    <th className="p-4 text-sm font-bold text-slate-800 bg-yellow-100/70">Username</th>
+                    <th className="p-4 text-sm font-bold text-slate-800 bg-yellow-100/70">Password</th>
                   </tr>
                 </thead>
                 <tbody>
                   {verifiedRegs.map(reg => {
                     const pkg = packages.find(p => p.id === reg.packageId);
+                    const pkgName = reg.packageName || (pkg ? pkg.name : '-');
                     return (
-                      <tr key={reg.id} className="border-b">
-                        <td className="p-4 font-semibold">{reg.name}</td>
-                        <td className="p-4 text-sm">{pkg ? pkg.name : '-'}</td>
-                        <td className="p-4 text-sm text-gray-600 bg-yellow-50/30">
+                      <tr key={reg.id} className="border-b border-sky-50">
+                        <td className="p-4 font-semibold text-slate-900">{reg.name}</td>
+                        <td className="p-4 text-sm text-sky-800 font-medium">{pkgName}</td>
+                        <td className="p-4 text-sm text-slate-600 bg-yellow-50/40">
                           {reg.verifiedAt ? new Date(reg.verifiedAt).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' }) : new Date(reg.date).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' })}
                         </td>
-                        <td className="p-4 font-mono font-bold bg-yellow-50/30">{reg.username}</td>
-                        <td className="p-4 font-mono font-bold text-red-600 bg-yellow-50/30">{reg.password}</td>
+                        <td className="p-4 font-mono font-bold text-slate-900 bg-yellow-50/40">{reg.username}</td>
+                        <td className="p-4 font-mono font-bold text-rose-600 bg-yellow-50/40">{reg.password}</td>
                       </tr>
                     )
                   })}
@@ -872,8 +1125,7 @@
     function AdminRevenue({ registrations, packages, showToast }) {
       const verifiedRegs = registrations.filter(r => r.status === 'verified' && !r.isDeletedRevenue);
       const totalRevenue = verifiedRegs.reduce((sum, reg) => {
-        const pkg = packages.find(p => p.id === reg.packageId);
-        return sum + (pkg ? pkg.price : 0);
+        return sum + getLockedRegistrationPrice(reg, packages);
       }, 0);
 
       const handleDeleteRevenueRow = async (id) => {
@@ -888,34 +1140,45 @@
       return (
         <div>
           <div className="flex justify-between items-end mb-8">
-            <h2 className="text-2xl font-bold">Rekap Pendapatan</h2>
-            {/* Tombol dengan ukuran margin 2 diatur pada parameter ketiga pdfMargin */}
-            <button onClick={() => downloadPDF('pdf-revenue', 'Rekap_Pendapatan.pdf', 2)} className="bg-black text-white px-4 py-2 rounded text-sm no-print">Unduh PDF</button>
+            <div>
+              <h2 className="text-2xl font-extrabold text-slate-900">Rekap Pendapatan</h2>
+              <p className="text-xs text-slate-500 mt-1">Nominal mengikuti harga yang berlaku saat pendaftar melakukan registrasi.</p>
+            </div>
+            <button onClick={() => downloadPDF('pdf-revenue', 'Rekap_Pendapatan.pdf', 2)} className="bg-gradient-to-r from-sky-500 to-sky-600 text-white px-4 py-2 rounded-lg text-sm font-medium no-print shadow">Unduh PDF</button>
           </div>
-          <div className="bg-green-50 p-6 rounded-xl border border-green-200 mb-6 flex justify-between items-center">
-             <p className="font-semibold text-green-800">Total Pendapatan</p>
-             <p className="text-4xl font-extrabold text-green-600">Rp {totalRevenue.toLocaleString('id-ID')}</p>
+          <div className="bg-gradient-to-r from-sky-100 via-white to-yellow-100 p-6 rounded-xl border border-sky-200 mb-6 flex justify-between items-center shadow-sm">
+             <p className="font-bold text-slate-800">Total Pendapatan</p>
+             <p className="text-4xl font-extrabold text-sky-700">Rp {totalRevenue.toLocaleString('id-ID')}</p>
           </div>
-          <div id="pdf-revenue" className="bg-white rounded-xl shadow border overflow-hidden">
+          <div id="pdf-revenue" className="bg-white rounded-xl shadow border border-sky-200 overflow-hidden">
              <table className="w-full text-left border-collapse">
                  <thead>
-                   <tr className="bg-gray-100">
-                     <th className="p-4 text-sm font-bold">Nama</th>
-                     <th className="p-4 text-sm font-bold">Paket</th>
-                     <th className="p-4 text-sm font-bold text-right">Nominal Masuk</th>
-                     <th className="p-4 text-sm font-bold text-center no-print">Aksi</th>
+                   <tr className="bg-gradient-to-r from-sky-100 to-yellow-100">
+                     <th className="p-4 text-sm font-bold text-slate-800">Nama</th>
+                     <th className="p-4 text-sm font-bold text-slate-800">Paket</th>
+                     <th className="p-4 text-sm font-bold text-slate-800 text-right">Nominal Masuk</th>
+                     <th className="p-4 text-sm font-bold text-slate-800 text-center no-print">Aksi</th>
                    </tr>
                  </thead>
                  <tbody>
                    {verifiedRegs.map(reg => {
                      const pkg = packages.find(p => p.id === reg.packageId);
+                     const pkgName = reg.packageName || (pkg ? pkg.name : '-');
+                     const lockedPrice = getLockedRegistrationPrice(reg, packages);
                      return (
-                       <tr key={reg.id} className="border-b">
-                         <td className="p-4 font-semibold">{reg.name}</td>
-                         <td className="p-4 text-sm">{pkg ? pkg.name : '-'}</td>
-                         <td className="p-4 font-bold text-green-600 text-right">Rp {pkg ? pkg.price.toLocaleString('id-ID') : '0'}</td>
+                       <tr key={reg.id} className="border-b border-sky-50">
+                         <td className="p-4 font-semibold text-slate-900">{reg.name}</td>
+                         <td className="p-4 text-sm text-slate-700">
+                           {pkgName}
+                           {reg.isDiscounted && (
+                             <span className="ml-2 text-[11px] font-bold bg-yellow-100 text-slate-800 px-2 py-0.5 rounded-full border border-yellow-200">
+                               Harga Diskon
+                             </span>
+                           )}
+                         </td>
+                         <td className="p-4 font-bold text-sky-700 text-right">Rp {lockedPrice.toLocaleString('id-ID')}</td>
                          <td className="p-4 text-center no-print">
-                           <button onClick={() => handleDeleteRevenueRow(reg.id)} className="bg-red-100 text-red-700 px-3 py-1 text-xs rounded">Hapus</button>
+                           <button onClick={() => handleDeleteRevenueRow(reg.id)} className="bg-rose-100 text-rose-700 hover:bg-rose-200 px-3 py-1 text-xs rounded-lg font-semibold">Hapus</button>
                          </td>
                        </tr>
                      )
@@ -928,23 +1191,25 @@
     }
 
     // --- ADMIN PACKAGES ---
-    function AdminPackages({ packages, showToast }) {
+    function AdminPackages({ packages, registrations, showToast }) {
       const [editing, setEditing] = useState(null);
-      const [formData, setFormData] = useState({ name: '', price: '', desc: '' });
+      const [formData, setFormData] = useState({ name: '', price: '', desc: '', quota: '' });
       const [isSaving, setIsSaving] = useState(false);
 
       const handleSave = async (e) => {
         e.preventDefault();
         setIsSaving(true);
         try {
+          const parsedQuota = formData.quota !== '' && Number(formData.quota) > 0 ? Number(formData.quota) : null;
           const targetRef = editing ? doc(db, "packages", editing) : doc(collection(db, "packages"));
           await setDoc(targetRef, {
             name: formData.name,
             price: Number(formData.price) || 0,
-            desc: formData.desc
+            desc: formData.desc,
+            quota: parsedQuota
           }, { merge: true });
           showToast(editing ? 'Paket diupdate di Database' : 'Paket ditambah ke Database', 'success');
-          setFormData({ name: '', price: '', desc: '' });
+          setFormData({ name: '', price: '', desc: '', quota: '' });
           setEditing(null);
         } catch(err) {
           console.error('Gagal menyimpan paket:', err);
@@ -964,34 +1229,65 @@
 
       return (
         <div>
-          <h2 className="text-2xl font-bold mb-6">Kelola Paket Bimbel</h2>
+          <h2 className="text-2xl font-extrabold text-slate-900 mb-6">Kelola Paket Bimbel</h2>
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-            <div className="bg-white p-6 rounded-xl shadow border h-fit">
-              <h3 className="text-lg font-bold mb-4">{editing ? 'Edit' : 'Tambah'} Paket</h3>
+            <div className="bg-white p-6 rounded-xl shadow border border-sky-200 h-fit">
+              <h3 className="text-lg font-bold text-slate-900 mb-4">{editing ? 'Edit' : 'Tambah'} Paket</h3>
               <form onSubmit={handleSave} className="space-y-4">
-                <input type="text" required value={formData.name} onChange={e=>setFormData({...formData, name: e.target.value})} className="w-full border p-2 rounded" placeholder="Nama Paket"/>
-                <input type="number" required value={formData.price} onChange={e=>setFormData({...formData, price: e.target.value})} className="w-full border p-2 rounded" placeholder="Harga (Rp)"/>
-                <textarea required value={formData.desc} onChange={e=>setFormData({...formData, desc: e.target.value})} className="w-full border p-2 rounded h-24" placeholder="Deskripsi"></textarea>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Nama Paket</label>
+                  <input type="text" required value={formData.name} onChange={e=>setFormData({...formData, name: e.target.value})} className="w-full border border-sky-200 p-2.5 rounded-lg focus:ring-2 focus:ring-sky-400" placeholder="Nama Paket"/>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Harga (Rp)</label>
+                  <input type="number" required value={formData.price} onChange={e=>setFormData({...formData, price: e.target.value})} className="w-full border border-sky-200 p-2.5 rounded-lg focus:ring-2 focus:ring-sky-400" placeholder="Harga (Rp)"/>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Kuota Pendaftar (Opsional)</label>
+                  <input type="number" min="1" value={formData.quota} onChange={e=>setFormData({...formData, quota: e.target.value})} className="w-full border border-sky-200 p-2.5 rounded-lg focus:ring-2 focus:ring-sky-400" placeholder="Kosongkan = Tak Terhingga"/>
+                  <p className="text-[11px] text-slate-500 mt-1">Jika dikosongkan, kuota paket otomatis tak terhingga.</p>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Deskripsi</label>
+                  <textarea required value={formData.desc} onChange={e=>setFormData({...formData, desc: e.target.value})} className="w-full border border-sky-200 p-2.5 rounded-lg h-24 focus:ring-2 focus:ring-sky-400" placeholder="Deskripsi"></textarea>
+                </div>
                 <div className="flex gap-2">
-                  <button type="submit" disabled={isSaving} className="bg-sky-500 text-white px-4 py-2 rounded flex-1">{isSaving ? 'Menyimpan...' : 'Simpan'}</button>
-                  {editing && <button type="button" onClick={() => {setEditing(null); setFormData({name:'',price:'',desc:''})}} className="bg-gray-200 px-4 py-2 rounded">Batal</button>}
+                  <button type="submit" disabled={isSaving} className="bg-gradient-to-r from-sky-500 to-sky-400 text-white font-bold px-4 py-2.5 rounded-lg flex-1 shadow">{isSaving ? 'Menyimpan...' : 'Simpan'}</button>
+                  {editing && <button type="button" onClick={() => {setEditing(null); setFormData({name:'',price:'',desc:'',quota:''})}} className="bg-slate-200 text-slate-800 px-4 py-2.5 rounded-lg font-medium">Batal</button>}
                 </div>
               </form>
             </div>
             <div className="lg:col-span-2 space-y-4">
-              {packages.map(pkg => (
-                <div key={pkg.id} className="bg-white p-5 rounded-xl shadow flex justify-between items-center">
-                  <div>
-                    <h4 className="font-bold text-lg">{pkg.name}</h4>
-                    <p className="text-sky-600 font-semibold mb-1">Rp {Number(pkg.price || 0).toLocaleString('id-ID')}</p>
-                    <p className="text-sm text-gray-500">{pkg.desc}</p>
+              {packages.map(pkg => {
+                const qInfo = getQuotaInfo(pkg, registrations);
+                return (
+                  <div key={pkg.id} className="bg-white p-5 rounded-xl shadow border border-sky-200 flex justify-between items-center">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2 mb-1">
+                        <h4 className="font-bold text-lg text-slate-900">{pkg.name}</h4>
+                        <span className={`text-xs font-bold px-2.5 py-0.5 rounded-full border ${
+                          qInfo.isFull 
+                            ? 'bg-rose-100 text-rose-700 border-rose-200' 
+                            : qInfo.hasLimit 
+                            ? 'bg-sky-100 text-sky-800 border-sky-200' 
+                            : 'bg-yellow-100 text-slate-800 border-yellow-200'
+                        }`}>
+                          {qInfo.hasLimit 
+                            ? `Kuota: ${qInfo.registeredCount} / ${qInfo.quotaLimit} ${qInfo.isFull ? '(Penuh)' : ''}`
+                            : `Terdaftar: ${qInfo.registeredCount} / Tak Terhingga`
+                          }
+                        </span>
+                      </div>
+                      <p className="text-sky-700 font-bold mb-1">Rp {Number(pkg.price || 0).toLocaleString('id-ID')}</p>
+                      <p className="text-sm text-slate-500">{pkg.desc}</p>
+                    </div>
+                    <div className="flex flex-col gap-2 ml-4">
+                      <button onClick={() => {setEditing(pkg.id); setFormData({name:pkg.name, price:pkg.price, desc:pkg.desc, quota: pkg.quota ? String(pkg.quota) : ''})}} className="bg-yellow-100 text-slate-900 border border-yellow-300 px-3 py-1 text-sm rounded-lg font-semibold">Edit</button>
+                      <button onClick={() => handleDelete(pkg.id)} className="bg-rose-100 text-rose-700 px-3 py-1 text-sm rounded-lg font-semibold">Hapus</button>
+                    </div>
                   </div>
-                  <div className="flex flex-col gap-2 ml-4">
-                    <button onClick={() => {setEditing(pkg.id); setFormData({name:pkg.name, price:pkg.price, desc:pkg.desc})}} className="bg-yellow-100 text-yellow-800 px-3 py-1 text-sm rounded">Edit</button>
-                    <button onClick={() => handleDelete(pkg.id)} className="bg-red-100 text-red-800 px-3 py-1 text-sm rounded">Hapus</button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -1033,30 +1329,30 @@
 
       return (
         <div>
-          <h2 className="text-2xl font-bold mb-6">Metode Pembayaran</h2>
+          <h2 className="text-2xl font-extrabold text-slate-900 mb-6">Metode Pembayaran</h2>
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-            <div className="bg-white p-6 rounded-xl shadow border h-fit">
+            <div className="bg-white p-6 rounded-xl shadow border border-sky-200 h-fit">
               <form onSubmit={handleSave} className="space-y-4">
-                <input type="text" required value={formData.type} onChange={e=>setFormData({...formData, type: e.target.value})} className="w-full border p-2 rounded" placeholder="Bank / E-Wallet"/>
-                <input type="text" required value={formData.account} onChange={e=>setFormData({...formData, account: e.target.value})} className="w-full border p-2 rounded" placeholder="No Rekening"/>
-                <textarea required value={formData.instructions} onChange={e=>setFormData({...formData, instructions: e.target.value})} className="w-full border p-2 rounded h-24" placeholder="Instruksi"></textarea>
+                <input type="text" required value={formData.type} onChange={e=>setFormData({...formData, type: e.target.value})} className="w-full border border-sky-200 p-2.5 rounded-lg" placeholder="Bank / E-Wallet"/>
+                <input type="text" required value={formData.account} onChange={e=>setFormData({...formData, account: e.target.value})} className="w-full border border-sky-200 p-2.5 rounded-lg" placeholder="No Rekening"/>
+                <textarea required value={formData.instructions} onChange={e=>setFormData({...formData, instructions: e.target.value})} className="w-full border border-sky-200 p-2.5 rounded-lg h-24" placeholder="Instruksi"></textarea>
                 <div className="flex gap-2">
-                  <button type="submit" disabled={isSaving} className="bg-sky-500 text-white px-4 py-2 rounded flex-1">{isSaving ? 'Menyimpan...' : 'Simpan'}</button>
-                  {editing && <button type="button" onClick={() => {setEditing(null); setFormData({type:'',account:'',instructions:''})}} className="bg-gray-200 px-4 py-2 rounded">Batal</button>}
+                  <button type="submit" disabled={isSaving} className="bg-gradient-to-r from-sky-500 to-sky-400 text-white font-bold px-4 py-2.5 rounded-lg flex-1 shadow">{isSaving ? 'Menyimpan...' : 'Simpan'}</button>
+                  {editing && <button type="button" onClick={() => {setEditing(null); setFormData({type:'',account:'',instructions:''})}} className="bg-slate-200 text-slate-800 px-4 py-2.5 rounded-lg font-medium">Batal</button>}
                 </div>
               </form>
             </div>
             <div className="lg:col-span-2 space-y-4">
               {payments.map(pay => (
-                <div key={pay.id} className="bg-white p-5 rounded-xl shadow flex justify-between items-start">
+                <div key={pay.id} className="bg-white p-5 rounded-xl shadow border border-sky-200 flex justify-between items-start">
                   <div>
-                    <h4 className="font-bold text-lg">{pay.type}</h4>
-                    <p className="font-mono bg-gray-100 inline-block rounded px-2">{pay.account}</p>
-                    <p className="text-sm text-gray-500 mt-2">{pay.instructions}</p>
+                    <h4 className="font-bold text-lg text-slate-900">{pay.type}</h4>
+                    <p className="font-mono bg-sky-50 border border-sky-100 text-slate-800 inline-block rounded px-2 py-0.5 mt-1">{pay.account}</p>
+                    <p className="text-sm text-slate-500 mt-2">{pay.instructions}</p>
                   </div>
                   <div className="flex flex-col gap-2 ml-4">
-                    <button onClick={() => {setEditing(pay.id); setFormData({type:pay.type, account:pay.account, instructions:pay.instructions})}} className="bg-yellow-100 text-yellow-800 px-3 py-1 text-sm rounded">Edit</button>
-                    <button onClick={() => handleDelete(pay.id)} className="bg-red-100 text-red-800 px-3 py-1 text-sm rounded">Hapus</button>
+                    <button onClick={() => {setEditing(pay.id); setFormData({type:pay.type, account:pay.account, instructions:pay.instructions})}} className="bg-yellow-100 text-slate-900 border border-yellow-300 px-3 py-1 text-sm rounded-lg font-semibold">Edit</button>
+                    <button onClick={() => handleDelete(pay.id)} className="bg-rose-100 text-rose-700 px-3 py-1 text-sm rounded-lg font-semibold">Hapus</button>
                   </div>
                 </div>
               ))}
@@ -1067,19 +1363,19 @@
     }
 
     // --- ADMIN SETTINGS ---
-    function AdminSettings({ settings, showToast }) {
+    function AdminSettings({ settings, packages, showToast }) {
       const [formData, setFormData] = useState(settings);
       const [isSaving, setIsSaving] = useState(false);
       const [isProcessingLogo, setIsProcessingLogo] = useState(false);
       const [isDirty, setIsDirty] = useState(false);
       const [logoError, setLogoError] = useState(false);
 
-      // Sinkronkan hanya jika tidak ada perubahan teks yang belum disimpan
+      // Sinkronkan hanya saat settings dari Firebase berubah dan tidak ada input yang belum disimpan
       useEffect(() => {
         if (!isDirty) {
           setFormData(settings);
         }
-      }, [settings, isDirty]);
+      }, [settings]);
 
       useEffect(() => {
         setLogoError(false);
@@ -1090,12 +1386,67 @@
         setFormData(prev => ({ ...prev, [field]: value }));
       };
 
+      const handleDiscountChange = (pkgId, field, value) => {
+        setIsDirty(true);
+        setFormData(prev => {
+          const currentAll = prev.packageDiscounts || {};
+          const currentPkgDisc = currentAll[pkgId] || { enabled: false, discountPrice: '', endAt: '' };
+          return {
+            ...prev,
+            packageDiscounts: {
+              ...currentAll,
+              [pkgId]: {
+                ...currentPkgDisc,
+                [field]: value
+              }
+            }
+          };
+        });
+      };
+
       const handleSave = async (e) => {
         e.preventDefault();
         if (isProcessingLogo) {
           showToast('Tunggu sebentar, logo masih diproses...', 'info');
           return;
         }
+
+        // Validasi pengaturan diskon paket sebelum simpan
+        const cleanedDiscounts = {};
+        const currentDiscounts = formData.packageDiscounts || {};
+        const now = Date.now();
+
+        for (const pkg of packages) {
+          const d = currentDiscounts[pkg.id];
+          if (d && d.enabled) {
+            const discVal = Number(d.discountPrice);
+            if (d.discountPrice === '' || Number.isNaN(discVal) || discVal < 0 || discVal >= Number(pkg.price || 0)) {
+              showToast(`Harga diskon paket "${pkg.name}" harus lebih kecil dari harga asli (Rp ${Number(pkg.price || 0).toLocaleString('id-ID')}).`, 'error');
+              return;
+            }
+            if (!d.endAt) {
+              showToast(`Harap tentukan batas tanggal & jam diskon untuk paket "${pkg.name}".`, 'error');
+              return;
+            }
+            const endMs = new Date(d.endAt).getTime();
+            if (Number.isNaN(endMs) || endMs <= now) {
+              showToast(`Batas tanggal & jam diskon paket "${pkg.name}" harus lebih dari waktu sekarang.`, 'error');
+              return;
+            }
+            cleanedDiscounts[pkg.id] = {
+              enabled: true,
+              discountPrice: discVal,
+              endAt: d.endAt
+            };
+          } else {
+            cleanedDiscounts[pkg.id] = {
+              enabled: false,
+              discountPrice: '',
+              endAt: ''
+            };
+          }
+        }
+
         setIsSaving(true);
         try {
           const payload = {
@@ -1103,9 +1454,11 @@
             adminPhone: (formData.adminPhone || '').trim(),
             waRegTemplate: formData.waRegTemplate || '',
             waApproveTemplate: formData.waApproveTemplate || '',
+            packageDiscounts: cleanedDiscounts,
             updatedAt: new Date().toISOString()
           };
           await setDoc(doc(db, "settings", "global"), payload, { merge: true });
+          setFormData(payload);
           setIsDirty(false);
           showToast('Pengaturan tersimpan permanen ke Database!', 'success');
         } catch(err) {
@@ -1152,7 +1505,6 @@
               canvas.width = targetWidth;
               canvas.height = targetHeight;
 
-              // Isi latar putih agar PNG transparan tidak berubah menjadi hitam
               ctx.fillStyle = '#ffffff';
               ctx.fillRect(0, 0, canvas.width, canvas.height);
               ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
@@ -1164,7 +1516,6 @@
                 base64 = canvas.toDataURL('image/jpeg', quality);
               }
 
-              // Langsung simpan logo ke Firebase agar permanen meski user lupa klik Simpan Pengaturan
               await setDoc(doc(db, "settings", "global"), {
                 logo: base64,
                 updatedAt: new Date().toISOString()
@@ -1189,32 +1540,107 @@
       const previewLogo = logoError || !formData.logo ? DEFAULT_SETTINGS.logo : formData.logo;
 
       return (
-        <div className="max-w-3xl">
-          <h2 className="text-2xl font-bold mb-6">Pengaturan Website</h2>
-          <form onSubmit={handleSave} className="bg-white p-6 md:p-8 rounded-xl shadow border space-y-6">
-            <div>
-              <label className="block text-sm font-semibold mb-2">Logo Website</label>
-              <div className="flex items-center gap-4">
-                <img src={previewLogo} alt="Logo" onError={() => setLogoError(true)} className="h-20 w-auto border rounded-lg bg-gray-50 object-contain p-2" />
-                <div>
-                  <input type="file" accept="image/*" disabled={isProcessingLogo} onChange={handleLogoUpload} className="text-sm file:py-2 file:px-4 file:rounded file:border-0 file:bg-sky-50 file:text-sky-700 cursor-pointer disabled:opacity-50" />
-                  {isProcessingLogo && <p className="text-xs text-sky-600 mt-1 font-medium">Mengompresi & menyimpan logo ke Firebase...</p>}
+        <div className="max-w-4xl">
+          <h2 className="text-2xl font-extrabold text-slate-900 mb-6">Pengaturan Website</h2>
+          <form onSubmit={handleSave} className="bg-white p-6 md:p-8 rounded-2xl shadow border border-sky-200 space-y-8">
+            <div className="space-y-6">
+              <div>
+                <label className="block text-sm font-semibold text-slate-800 mb-2">Logo Website</label>
+                <div className="flex items-center gap-4">
+                  <img src={previewLogo} alt="Logo" onError={() => setLogoError(true)} className="h-20 w-auto border border-sky-200 rounded-lg bg-sky-50/40 object-contain p-2" />
+                  <div>
+                    <input type="file" accept="image/*" disabled={isProcessingLogo} onChange={handleLogoUpload} className="text-sm file:py-2 file:px-4 file:rounded-lg file:border-0 file:bg-sky-100 file:text-sky-800 font-medium cursor-pointer disabled:opacity-50" />
+                    {isProcessingLogo && <p className="text-xs text-sky-600 mt-1 font-medium">Mengompresi & menyimpan logo ke Firebase...</p>}
+                  </div>
                 </div>
               </div>
+              <div>
+                <label className="block text-sm font-semibold text-slate-800 mb-1">Nomor WhatsApp Admin</label>
+                <input type="text" value={formData.adminPhone} onChange={e=>handleFieldChange('adminPhone', e.target.value)} className="w-full border border-sky-200 p-3 rounded-lg focus:ring-2 focus:ring-sky-400" placeholder="Contoh: 085709631793" required />
+              </div>
+              <div>
+                <label className="block text-sm font-semibold text-slate-800 mb-1">Template WA Pendaftaran Baru</label>
+                <textarea value={formData.waRegTemplate} onChange={e=>handleFieldChange('waRegTemplate', e.target.value)} className="w-full border border-sky-200 p-3 rounded-lg h-24 focus:ring-2 focus:ring-sky-400" required></textarea>
+              </div>
+              <div>
+                <label className="block text-sm font-semibold text-slate-800 mb-1">Template WA Balasan (Konfirmasi Akun)</label>
+                <textarea value={formData.waApproveTemplate} onChange={e=>handleFieldChange('waApproveTemplate', e.target.value)} className="w-full border border-sky-200 p-3 rounded-lg h-24 focus:ring-2 focus:ring-sky-400" required></textarea>
+              </div>
             </div>
-            <div>
-              <label className="block text-sm font-semibold mb-1">Nomor WhatsApp Admin</label>
-              <input type="text" value={formData.adminPhone} onChange={e=>handleFieldChange('adminPhone', e.target.value)} className="w-full border p-3 rounded-lg" placeholder="Contoh: 085709631793" required />
+
+            {/* PENGATURAN DISKON PAKET */}
+            <div className="pt-6 border-t border-sky-200">
+              <div className="mb-4">
+                <h3 className="text-lg font-extrabold text-slate-900">Pengaturan Diskon Paket</h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  Atur harga diskon beserta batas tanggal & jam berakhirnya. Jika batas waktu sudah lewat, sistem otomatis mereset harga paket kembali ke harga awal.
+                </p>
+              </div>
+
+              {packages.length === 0 ? (
+                <div className="p-4 bg-sky-50 border border-sky-200 rounded-xl text-sm text-slate-600">
+                  Belum ada paket tersedia. Silakan tambahkan paket terlebih dahulu di menu Kelola Paket.
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {packages.map(pkg => {
+                    const disc = (formData.packageDiscounts && formData.packageDiscounts[pkg.id]) || { enabled: false, discountPrice: '', endAt: '' };
+                    const isExpired = disc.enabled && disc.endAt && new Date(disc.endAt).getTime() <= Date.now();
+                    return (
+                      <div key={pkg.id} className="p-4 rounded-xl border border-sky-200 bg-gradient-to-r from-sky-50/70 via-white to-yellow-50/70 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h4 className="font-bold text-slate-900">{pkg.name}</h4>
+                            <p className="text-xs text-slate-600">Harga Awal: <strong className="text-sky-700">Rp {Number(pkg.price || 0).toLocaleString('id-ID')}</strong></p>
+                          </div>
+                          <label className="flex items-center gap-2 cursor-pointer bg-white px-3 py-1.5 rounded-lg border border-sky-200 shadow-sm">
+                            <input 
+                              type="checkbox" 
+                              checked={Boolean(disc.enabled)} 
+                              onChange={e => handleDiscountChange(pkg.id, 'enabled', e.target.checked)}
+                              className="w-4 h-4 text-sky-500 rounded focus:ring-sky-400"
+                            />
+                            <span className="text-sm font-semibold text-slate-800">Aktifkan Diskon</span>
+                          </label>
+                        </div>
+
+                        {disc.enabled && (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-sky-100">
+                            <div>
+                              <label className="block text-xs font-semibold text-slate-700 mb-1">Harga Setelah Diskon (Rp)</label>
+                              <input 
+                                type="number" 
+                                min="0"
+                                required
+                                value={disc.discountPrice} 
+                                onChange={e => handleDiscountChange(pkg.id, 'discountPrice', e.target.value)}
+                                className="w-full border border-sky-200 bg-white p-2.5 rounded-lg text-sm focus:ring-2 focus:ring-sky-400"
+                                placeholder="Contoh: 75000"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-semibold text-slate-700 mb-1">Batas Tanggal & Jam Berakhir</label>
+                              <input 
+                                type="datetime-local" 
+                                required
+                                value={disc.endAt} 
+                                onChange={e => handleDiscountChange(pkg.id, 'endAt', e.target.value)}
+                                className="w-full border border-sky-200 bg-white p-2.5 rounded-lg text-sm focus:ring-2 focus:ring-sky-400"
+                              />
+                              {isExpired && (
+                                <p className="text-[11px] text-rose-600 font-semibold mt-1">Batas waktu sudah terlewati, silakan perbarui ke waktu mendatang.</p>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-            <div>
-              <label className="block text-sm font-semibold mb-1">Template WA Pendaftaran Baru</label>
-              <textarea value={formData.waRegTemplate} onChange={e=>handleFieldChange('waRegTemplate', e.target.value)} className="w-full border p-3 rounded-lg h-24" required></textarea>
-            </div>
-            <div>
-              <label className="block text-sm font-semibold mb-1">Template WA Balasan (Konfirmasi Akun)</label>
-              <textarea value={formData.waApproveTemplate} onChange={e=>handleFieldChange('waApproveTemplate', e.target.value)} className="w-full border p-3 rounded-lg h-24" required></textarea>
-            </div>
-            <button type="submit" disabled={isSaving || isProcessingLogo} className="bg-black hover:bg-gray-800 text-white font-bold py-3 px-6 rounded-lg w-full md:w-auto shadow-md disabled:opacity-50">
+
+            <button type="submit" disabled={isSaving || isProcessingLogo} className="bg-gradient-to-r from-yellow-300 via-yellow-400 to-amber-300 hover:from-yellow-400 hover:to-amber-400 text-slate-900 font-extrabold py-3 px-8 rounded-xl w-full md:w-auto shadow-md border border-yellow-400/50 disabled:opacity-50 transition">
               {isSaving ? 'Menyimpan...' : isProcessingLogo ? 'Memproses Logo...' : 'Simpan Pengaturan'}
             </button>
           </form>
